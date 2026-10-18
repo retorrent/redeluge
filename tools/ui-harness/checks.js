@@ -212,6 +212,62 @@
         var now = row();
         say('a changed value repaints the row', now !== before && now.indexOf('975.6') !== -1);
 
+        // --- a poll does not redraw row by row --------------------------
+        // Each `update` event cost a `refreshRow` over every column, twice per
+        // torrent that moved, on top of the full refresh: past a few hundred
+        // torrents every poll froze the page.
+        var view = grid.getView();
+        var realRefreshRow = view.refreshRow;
+        var rowRefreshes = 0;
+        view.refreshRow = function () {
+            rowRefreshes++;
+            return realRefreshRow.apply(this, arguments);
+        };
+        var many = torrents(600);
+        grid.update(many, true);
+        Object.keys(many).forEach(function (id) {
+            many[id].upload_payload_rate = 999000;
+        });
+        grid.update(many);
+        view.refreshRow = realRefreshRow;
+        say('a poll of 600 changed torrents redraws no row one by one (' + rowRefreshes + ')', rowRefreshes === 0);
+        say('and still repaints the moved value', row().indexOf('975.6') !== -1);
+
+        grid.onTorrentsRemoved(Object.keys(many).slice(0, 400));
+        say('removing 400 at once leaves the other 200', grid.getStore().getCount() === 200);
+
+        // --- a filter click is drawn from the list already here ----------
+        var lib = torrents(40);
+        Object.keys(lib).forEach(function (id, i) {
+            lib[id].label = 'label' + (i % 4);
+            lib[id].state = i % 2 ? 'Paused' : 'Seeding';
+            lib[id].upload_payload_rate = i % 5 ? 0 : 1000;
+            delete lib[id].owner; // the Owner column is off: the key is not asked for
+        });
+        var count = function (o) { return o ? Object.keys(o).length : -1; };
+        var ui = deluge.ui;
+        say('one label is kept locally', count(ui.localFilter(lib, { label: 'label1' })) === 10);
+        say('two filters both apply', count(ui.localFilter(lib, { label: 'label1', state: 'Paused' })) === 10);
+        say('Active is moving bytes', count(ui.localFilter(lib, { state: 'Active' })) === 8);
+        say('a state only the daemon knows is left to it', ui.localFilter(lib, { state: 'Unregistered' }) === null);
+        say('so is the search', ui.localFilter(lib, { keyword: 'x' }) === null);
+        say('and a field the list does not hold', ui.localFilter(lib, { owner: 'me' }) === null);
+
+        grid.update(lib, true);
+        ui.filters = {};
+        ui.preview({ label: 'label2' });
+        say('a click on a label shows its torrents at once', grid.getStore().getCount() === 10);
+        say('and the whole list is kept for the answer in flight', grid.lastTorrents === lib);
+        ui.filters = { label: 'label2' };
+        ui.preview({ label: 'label3' });
+        say('from a filtered list nothing is guessed', grid.getStore().getCount() === 10);
+        ui.filters = null;
+        say(
+            'going back to All is a change of question',
+            !Ext.areObjectsEqual({}, { state: 'Paused' }) && !Ext.areObjectsEqual({ state: 'Paused' }, {}) &&
+                Ext.areObjectsEqual({ label: 'a' }, { label: 'a' })
+        );
+
         // --- the poll loop ----------------------------------------------
         var polls = 0;
         var realUpdate = deluge.ui.update;
@@ -248,6 +304,15 @@
         deluge.ui.onVisibilityChanged();
         say('coming back asks straight away', polls === askedBefore + 1);
         say('and stops the session call', deluge.ui.heartbeat === undefined);
+
+        // A failed poll used to be the last one: only an answer re-armed it.
+        visible = true;
+        deluge.ui.running = undefined;
+        deluge.ui.checking = undefined;
+        deluge.ui.errorCount = 0;
+        deluge.ui.inFlight = true;
+        deluge.ui.onUpdateError({});
+        say('a failed poll schedules the next one', !!deluge.ui.running && !deluge.ui.inFlight);
 
         deluge.ui.update = realUpdate;
         if (deluge.ui.running) clearTimeout(deluge.ui.running);

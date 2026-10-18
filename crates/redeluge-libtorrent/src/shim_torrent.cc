@@ -151,14 +151,17 @@ TorrentStatus Session::torrent_status(rust::Str info_hash) const {
   return convert(require(to_string(info_hash)).status(kStatusFlags));
 }
 
-rust::Vec<TorrentStatus> Session::all_torrent_status() const {
-  // One call rather than one per handle. `torrent_handle::status()` takes the
-  // session's lock each time, so asking a thousand handles in a row took the
-  // lock a thousand times; `session::get_torrent_status` collects the lot
-  // under one. The predicate is every torrent, because the session holds
-  // exactly what this daemon put in it.
-  std::vector<lt::torrent_status> const statuses = session_->get_torrent_status(
-      [](lt::torrent_status const&) { return true; }, kStatusFlags);
+namespace {
+
+// One call rather than one per handle. `torrent_handle::status()` takes the
+// session's lock each time, so asking a thousand handles in a row took the
+// lock a thousand times; `session::get_torrent_status` collects the lot under
+// one. The predicate is every torrent, because the session holds exactly what
+// this daemon put in it.
+rust::Vec<TorrentStatus> every_status(lt::session& session,
+                                      lt::status_flags_t const flags) {
+  std::vector<lt::torrent_status> const statuses = session.get_torrent_status(
+      [](lt::torrent_status const&) { return true; }, flags);
 
   rust::Vec<TorrentStatus> out;
   out.reserve(statuses.size());
@@ -167,6 +170,18 @@ rust::Vec<TorrentStatus> Session::all_torrent_status() const {
     out.push_back(convert(status));
   }
   return out;
+}
+
+}  // namespace
+
+rust::Vec<TorrentStatus> Session::all_torrent_status() const {
+  return every_status(*session_, kStatusFlags);
+}
+
+rust::Vec<TorrentStatus> Session::all_torrent_states() const {
+  // No query flags: state, flags and the error are always filled in, and they
+  // are all a state sweep reads.
+  return every_status(*session_, lt::status_flags_t{});
 }
 
 rust::Vec<rust::String> Session::torrent_hashes() const {

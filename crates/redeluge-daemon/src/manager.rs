@@ -644,7 +644,10 @@ fn run(
         if last_sweep.elapsed() >= SWEEP_EVERY {
             last_sweep = Instant::now();
             let session_paused = state.session_paused;
-            for status in state.session.all_torrent_status() {
+            // States only. The full status walks every torrent's pieces for
+            // counters this never reads, on libtorrent's network thread, four
+            // times a second, and every call queued behind it waited too.
+            for status in state.session.all_torrent_states() {
                 let Some(torrent) = state.torrents.get(&status.info_hash) else {
                     continue;
                 };

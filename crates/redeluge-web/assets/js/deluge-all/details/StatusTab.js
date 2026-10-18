@@ -57,7 +57,12 @@ Deluge.details.StatusTab = Ext.extend(Ext.Panel, {
     },
 
     update: function (torrentId) {
-        if (!this.fields) this.getFields();
+        // The fields are the template's, found when it has loaded. Before
+        // then there is nothing to fill, and the next poll asks again. This
+        // called a `getFields` that does not exist, which threw out of every
+        // poll until the template arrived — and on every poll for good when
+        // it never did.
+        if (!this.fields) return;
         deluge.client.web.get_torrent_status(torrentId, Deluge.Keys.Status, {
             success: this.onRequestComplete,
             scope: this,

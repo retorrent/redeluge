@@ -235,6 +235,11 @@ deluge.ui = {
             clearTimeout(this.running);
             this.running = undefined;
         }
+        // Before anything waits on the server: a filter click is drawn from
+        // the list already here, so it shows at once, and the answer to the
+        // question sent below replaces it when it comes.
+        var filters = this.currentFilters();
+        this.preview(filters);
         if (this.inFlight) {
             // The previous poll has not answered yet, and asking again now
             // would only queue work behind it. Forgetting the request is the
@@ -252,17 +257,6 @@ deluge.ui = {
         if (!deluge.client.web || !deluge.client.web.update_ui) return;
         this.wanted = false;
         this.inFlight = true;
-
-        var filters = deluge.sidebar.getFilterStates();
-
-        // The search box narrows whatever the sidebar selected, rather than
-        // replacing it: searching inside a label is the useful thing to do.
-        var search = deluge.toolbar && deluge.toolbar.getSearch
-            ? deluge.toolbar.getSearch()
-            : '';
-        if (search) {
-            filters['keyword'] = search;
-        }
 
         this.oldFilters = this.filters;
         this.filters = filters;
@@ -288,6 +282,106 @@ deluge.ui = {
         });
         deluge.details.update();
     },
+
+    /**
+     * The question the sidebar and the search box are asking right now.
+     */
+    currentFilters: function () {
+        var filters = deluge.sidebar.getFilterStates();
+
+        // The search box narrows whatever the sidebar selected, rather than
+        // replacing it: searching inside a label is the useful thing to do.
+        var search = deluge.toolbar && deluge.toolbar.getSearch
+            ? deluge.toolbar.getSearch()
+            : '';
+        if (search) {
+            filters['keyword'] = search;
+        }
+        return filters;
+    },
+
+    /**
+     * Draws a filter from the list already held, without asking anyone.
+     *
+     * Only from the whole list (the last question had no filter) and only
+     * for the filters the browser can answer exactly as the server does:
+     * the same value in one field, or Active. The rest — the search, and the
+     * states that are about trackers, swarms or archives — wait for the
+     * server as before. Whatever is drawn here is replaced by the server's
+     * answer to the same question, a round trip later.
+     */
+    preview: function (filters) {
+        var all = deluge.torrents.lastTorrents;
+        if (!all || !this.filters || !Ext.isObjectEmpty(this.filters)) return;
+        if (Ext.isObjectEmpty(filters)) return;
+        var keep = this.localFilter(all, filters);
+        if (!keep) return;
+        deluge.torrents.update(keep, true);
+        // The grid keeps what it was given as the list to fold differences
+        // into; that list is still the whole one, and the answer to the poll
+        // already in flight is a difference against it.
+        deluge.torrents.lastTorrents = all;
+    },
+
+    /**
+     * The torrents a filter keeps, or null when the browser cannot say.
+     *
+     * Mirrors `matches_filter` in the daemon for the cases it handles, and
+     * declines the rest rather than guessing: a wrong preview is worse than
+     * none, since it shows torrents that then vanish.
+     */
+    localFilter: function (torrents, filters) {
+        var tests = [];
+        var sample = null;
+        for (var id in torrents) {
+            sample = torrents[id];
+            break;
+        }
+        if (!sample) return {};
+        for (var key in filters) {
+            var wanted = filters[key];
+            if (typeof wanted !== 'string') return null;
+            if (wanted === 'All') continue;
+            if (key === 'state' && wanted === 'Active') {
+                if (!('download_payload_rate' in sample) || !('upload_payload_rate' in sample)) {
+                    return null;
+                }
+                tests.push(function (t) {
+                    return t['download_payload_rate'] > 0 || t['upload_payload_rate'] > 0;
+                });
+                continue;
+            }
+            if (key === 'state' && this.localStates.indexOf(wanted) === -1) return null;
+            if (this.localFields.indexOf(key) === -1 || !(key in sample)) return null;
+            tests.push(
+                (function (key, wanted) {
+                    return function (t) {
+                        return t[key] === wanted;
+                    };
+                })(key, wanted)
+            );
+        }
+        var kept = {};
+        for (var tid in torrents) {
+            var ok = true;
+            for (var i = 0; i < tests.length && ok; i++) ok = tests[i](torrents[tid]);
+            if (ok) kept[tid] = torrents[tid];
+        }
+        return kept;
+    },
+
+    /** Fields the daemon filters on by plain equality. */
+    localFields: ['state', 'label', 'tracker_host', 'owner'],
+
+    /**
+     * States that are what the torrent is doing. The others the sidebar
+     * offers (Unregistered, Dead, the archive ones) ask about trackers,
+     * swarms and archives, which only the daemon knows.
+     */
+    localStates: [
+        'Allocating', 'Checking', 'Downloading', 'Seeding', 'Paused',
+        'Error', 'Queued', 'Moving',
+    ],
 
     onConnectionError: function (error) {
         if (this.checking) {
@@ -336,9 +430,19 @@ deluge.ui = {
             this.checking = setTimeout(this.checkConnection, 2000);
         }
         this.errorCount++;
-        if (this.running) {
-            clearTimeout(this.running);
-            this.running = undefined;
+        // Try again on the usual timer. Only a successful answer re-armed
+        // the loop, so the first failed poll — a timeout, a 502, the server
+        // restarting — was the last one: the list froze until something was
+        // clicked or the page reloaded, and the lost-connection path above,
+        // which needs a third failure, could never be reached. Once that path
+        // has started checking the connection, it restarts the loop itself.
+        if (this.checking) {
+            if (this.running) {
+                clearTimeout(this.running);
+                this.running = undefined;
+            }
+        } else {
+            this.schedule();
         }
     },
 
@@ -387,7 +491,14 @@ deluge.ui = {
             ? deluge.torrents.merge(data['torrents'], data['removed'])
             : data['torrents'];
 
-        if (Ext.areObjectsEqual(this.filters, this.oldFilters)) {
+        if (!Ext.areObjectsEqual(this.currentFilters(), this.filters)) {
+            // The answer to a question nobody is asking any more: the filter
+            // changed while it was on its way, and the list on screen is the
+            // preview of the new one. Kept, so the list stays whole, but not
+            // drawn over the preview — and the new question goes out now.
+            deluge.torrents.lastTorrents = torrents;
+            this.wanted = true;
+        } else if (Ext.areObjectsEqual(this.filters, this.oldFilters)) {
             deluge.torrents.update(torrents);
         } else {
             deluge.torrents.update(torrents, true);

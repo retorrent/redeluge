@@ -75,14 +75,9 @@ Deluge.details.FilesTab = Ext.extend(Ext.ux.tree.TreeGrid, {
     },
 
     clear: function () {
-        var root = this.getRootNode();
-        if (!root.hasChildNodes()) return;
-        root.cascade(function (node) {
-            var parentNode = node.parentNode;
-            if (!parentNode) return;
-            if (!parentNode.ownerTree) return;
-            parentNode.removeChild(node);
-        });
+        // Removing nodes while `cascade` walks them threw as soon as the root
+        // had two children, and left the rest behind.
+        this.getRootNode().removeAll(true);
     },
 
     createFileTree: function (files) {
@@ -226,7 +221,13 @@ Deluge.details.FilesTab = Ext.extend(Ext.ux.tree.TreeGrid, {
         }
     },
 
-    onRequestComplete: function (files, options) {
+    onRequestComplete: function (files, response, xhr, request) {
+        // Nothing, for a torrent removed between the click and the answer.
+        if (!files) return;
+        // An answer for the torrent selected before this one: drawn, it put
+        // that torrent's files under this one, and every poll after threw
+        // looking for files the tree did not have.
+        if (request && request.options.torrentId != this.torrentId) return;
         if (!this.getRootNode().hasChildNodes()) {
             this.createFileTree(files);
         } else {

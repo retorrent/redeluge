@@ -159,6 +159,9 @@ Deluge.add.AddWindow = Ext.extend(Deluge.add.Window, {
     clear: function () {
         this.list.getStore().removeAll();
         this.optionsPanel.clear();
+        // Every torrent the dialog ever read, file tree and all, was kept
+        // here for as long as the page was open.
+        this.optionsPanel.torrents = {};
         // Reset upload form so handler fires when a canceled file is reselected
         this.fileUploadForm.reset();
     },
@@ -204,8 +207,7 @@ Deluge.add.AddWindow = Ext.extend(Deluge.add.Window, {
         this.list.getStore().remove(torrent);
         this.optionsPanel.clear();
 
-        if (this.torrents && this.torrents[torrent.id])
-            delete this.torrents[torrent.id];
+        delete this.optionsPanel.torrents[torrent.get('info_hash')];
     },
 
     onSelect: function (list, selections) {

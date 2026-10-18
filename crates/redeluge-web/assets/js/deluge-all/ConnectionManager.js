@@ -162,6 +162,14 @@ Deluge.ConnectionManager = Ext.extend(Ext.Window, {
     },
 
     update: function () {
+        // One chain, and only while the window is open. This re-armed itself
+        // whatever happened, over a timer it did not clear: a disconnect that
+        // answered after the window closed, or a second click on Disconnect,
+        // left chains asking every host's status every two seconds for as
+        // long as the page stayed open.
+        if (this.updating) clearTimeout(this.updating);
+        this.updating = undefined;
+        if (!this.isVisible()) return;
         this.updating = setTimeout(this.update, 2000);
         this.list.getStore().each(function (r) {
             deluge.client.web.get_host_status(r.id, {

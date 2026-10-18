@@ -246,8 +246,12 @@ pub struct Torrent {
 ///
 /// Built once per call rather than once per torrent: the set is the same for
 /// every torrent in the answer.
+///
+/// Sorted, for a binary search: a status asks this once per field per
+/// torrent, and hashing the key with SipHash each time was a tenth of a poll.
+/// A couple of dozen short strings are found faster by comparing a few.
 #[derive(Debug, Default)]
-pub struct KeySet(Option<std::collections::HashSet<String>>);
+pub struct KeySet(Option<Vec<String>>);
 
 impl KeySet {
     /// Every key, which is what a client that names none is asking for.
@@ -257,12 +261,19 @@ impl KeySet {
 
     /// The keys a client named, or every key when it named none.
     pub fn of(keys: &Option<Vec<String>>) -> Self {
-        Self(keys.as_ref().map(|keys| keys.iter().cloned().collect()))
+        Self(keys.as_ref().map(|keys| {
+            let mut keys = keys.clone();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        }))
     }
 
     /// Whether this key is worth building.
     pub fn wants(&self, key: &str) -> bool {
-        self.0.as_ref().is_none_or(|keys| keys.contains(key))
+        self.0
+            .as_ref()
+            .is_none_or(|keys| keys.binary_search_by(|k| k.as_str().cmp(key)).is_ok())
     }
 }
 

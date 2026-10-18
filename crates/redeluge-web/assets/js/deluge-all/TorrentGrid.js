@@ -652,44 +652,58 @@
             this.lastTorrents = torrents;
             torrents = this.withoutHiddenLabels(torrents);
 
-            // Need to perform a complete reload of the torrent grid.
-            if (wipe) {
-                store.removeAll();
-                this.torrents = {};
-            }
+            // Silent until the end. Every `endEdit` and every `commit` below
+            // fires `update`, and the grid answers each one with
+            // `refreshRow`: an `indexOf` over the whole store and every
+            // column rendered, for rows off screen too, which undoes what the
+            // buffered view is for. Twice per torrent that moved, every poll,
+            // and then the full refresh at the bottom draws it all again
+            // anyway. Past a couple of hundred torrents that was the freeze;
+            // the refresh below is the only repaint this needs.
+            store.suspendEvents();
+            // In a `finally`: a store left suspended never repaints again.
+            try {
+                // Need to perform a complete reload of the torrent grid.
+                if (wipe) {
+                    store.removeAll();
+                    this.torrents = {};
+                }
 
-            var newTorrents = [];
+                var newTorrents = [];
 
-            // Update and add any new torrents.
-            for (var t in torrents) {
-                var torrent = torrents[t];
+                // Update and add any new torrents.
+                for (var t in torrents) {
+                    var torrent = torrents[t];
 
-                if (this.torrents[t]) {
-                    var record = store.getById(t);
-                    record.beginEdit();
-                    for (var k in torrent) {
-                        if (record.get(k) != torrent[k]) {
-                            record.set(k, torrent[k]);
+                    if (this.torrents[t]) {
+                        var record = store.getById(t);
+                        record.beginEdit();
+                        for (var k in torrent) {
+                            if (record.get(k) != torrent[k]) {
+                                record.set(k, torrent[k]);
+                            }
                         }
+                        record.endEdit();
+                    } else {
+                        var record = new Deluge.data.Torrent(torrent);
+                        record.id = t;
+                        this.torrents[t] = 1;
+                        newTorrents.push(record);
                     }
-                    record.endEdit();
-                } else {
-                    var record = new Deluge.data.Torrent(torrent);
-                    record.id = t;
-                    this.torrents[t] = 1;
-                    newTorrents.push(record);
                 }
-            }
-            store.add(newTorrents);
+                store.add(newTorrents);
 
-            // Remove any torrents that should not be in the store.
-            store.each(function (record) {
-                if (!torrents[record.id]) {
-                    store.remove(record);
-                    delete this.torrents[record.id];
-                }
-            }, this);
-            store.commitChanges();
+                // Remove any torrents that should not be in the store.
+                store.each(function (record) {
+                    if (!torrents[record.id]) {
+                        store.remove(record);
+                        delete this.torrents[record.id];
+                    }
+                }, this);
+                store.commitChanges();
+            } finally {
+                store.resumeEvents();
+            }
 
             // This is not only about order: it is what repaints the rows.
             // `BufferView.doUpdate` renders a row only when it has not been
@@ -895,19 +909,26 @@
 
         // private
         onTorrentsRemoved: function (torrentIds) {
-            var selModel = this.getSelectionModel();
-            Ext.each(
-                torrentIds,
-                function (torrentId) {
-                    var record = this.getStore().getById(torrentId);
-                    if (selModel.isSelected(record)) {
-                        selModel.deselectRow(this.getStore().indexOf(record));
-                    }
-                    this.getStore().remove(record);
-                    delete this.torrents[torrentId];
-                },
-                this
-            );
+            // One refresh for the lot: removing a few hundred at once (a
+            // cleanup, a removal of a whole label) one `remove` event at a
+            // time renumbered every row after each, which locked the page.
+            // The refresh also drops the gone rows from the selection.
+            var store = this.getStore();
+            store.suspendEvents();
+            try {
+                Ext.each(
+                    torrentIds,
+                    function (torrentId) {
+                        var record = store.getById(torrentId);
+                        if (record) store.remove(record);
+                        delete this.torrents[torrentId];
+                    },
+                    this
+                );
+            } finally {
+                store.resumeEvents();
+            }
+            this.getView().refresh();
         },
     });
     deluge.torrents = new Deluge.TorrentGrid();

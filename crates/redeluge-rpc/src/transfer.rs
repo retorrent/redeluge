@@ -84,7 +84,12 @@ pub fn encode_frame(value: &Value) -> Result<Vec<u8>> {
     use std::io::Write;
 
     let body = to_vec(value);
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    // The fastest level. Every poll's answer is compressed here and
+    // decompressed at once on the other side, usually the Web UI on the same
+    // machine: at the default level this was a fifth of the daemon's time for
+    // a few kilobytes saved on a loopback connection. Still zlib, so every
+    // Deluge client reads it as it always has.
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
     encoder
         .write_all(&body)
         .map_err(|err| Error::Compress(err.to_string()))?;

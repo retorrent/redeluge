@@ -101,7 +101,21 @@ Ext.ux.util.RpcClient = Ext.extend(Ext.util.Observable, {
     },
 
     _onSuccess: function (response, requestOptions) {
-        var responseObj = Ext.decode(response.responseText);
+        // A 200 that is not JSON — a proxy's login page once the session it
+        // guards has expired, an empty or cut-off body — threw here, before
+        // either callback ran. The poll loop waits for one of them to clear
+        // its in-flight flag, so it never polled again: the list froze until
+        // the page was reloaded. Answered as the failure it is instead.
+        var responseObj;
+        try {
+            responseObj = Ext.decode(response.responseText);
+            if (!responseObj || typeof responseObj !== 'object') throw responseObj;
+        } catch (e) {
+            return this._onFailure(
+                { status: response.status, statusText: 'not JSON' },
+                requestOptions
+            );
+        }
         var options = requestOptions.options;
         if (responseObj.error) {
             this.fireEvent('error', responseObj, response, requestOptions);

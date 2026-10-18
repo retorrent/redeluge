@@ -77,6 +77,7 @@ class Session {
 
   TorrentStatus torrent_status(rust::Str info_hash) const;
   rust::Vec<TorrentStatus> all_torrent_status() const;
+  rust::Vec<TorrentStatus> all_torrent_states() const;
   rust::Vec<rust::String> torrent_hashes() const;
   bool is_valid(rust::Str info_hash) const;
 

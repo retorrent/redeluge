@@ -47,6 +47,7 @@ Deluge.EventsManager = Ext.extend(Ext.util.Observable, {
             success: this.onGetEventsSuccess,
             failure: this.onGetEventsFailure,
             scope: this,
+            chain: this.chain,
         });
     },
 
@@ -59,6 +60,10 @@ Deluge.EventsManager = Ext.extend(Ext.util.Observable, {
         });
         this.running = true;
         this.errorCount = 0;
+        // A new chain, and the end of any before it. Logging in again while
+        // the old long poll was still held by the server started a second
+        // loop beside the first, for good.
+        this.chain = (this.chain || 0) + 1;
         this.getEvents();
     },
 
@@ -74,8 +79,8 @@ Deluge.EventsManager = Ext.extend(Ext.util.Observable, {
         this.start();
     },
 
-    onGetEventsSuccess: function (events) {
-        if (!this.running) return;
+    onGetEventsSuccess: function (events, response, xhr, request) {
+        if (!this.running || request.options.chain !== this.chain) return;
         if (events) {
             Ext.each(
                 events,
@@ -92,9 +97,9 @@ Deluge.EventsManager = Ext.extend(Ext.util.Observable, {
     },
 
     // private
-    onGetEventsFailure: function (result, error) {
+    onGetEventsFailure: function (result, error, request) {
         // the request timed out or we had a communication failure
-        if (!this.running) return;
+        if (!this.running || request.options.chain !== this.chain) return;
         if (!error.isTimeout && this.errorCount++ >= 3) {
             this.stop();
             return;

@@ -32,15 +32,18 @@ Ext.apply(Ext, {
         return true;
     },
 
+    // Both ways. It only walked the first object's keys, so `{}` equalled
+    // `{state: 'Paused'}`: going back to All from a filter looked like no
+    // change at all, and the list was patched rather than replaced.
     areObjectsEqual: function (obj1, obj2) {
-        var equal = true;
         if (!obj1 || !obj2) return false;
         for (var i in obj1) {
-            if (obj1[i] != obj2[i]) {
-                equal = false;
-            }
+            if (obj1[i] != obj2[i]) return false;
         }
-        return equal;
+        for (var j in obj2) {
+            if (!(j in obj1)) return false;
+        }
+        return true;
     },
 
     keys: function (obj) {

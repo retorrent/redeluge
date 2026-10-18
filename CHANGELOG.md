@@ -8,6 +8,55 @@ version the daemon reports to clients. It reported Deluge's `2.2.1` until then;
 a client that checks the version to decide whether it can speak to this daemon
 may refuse the new one.
 
+## [1.11.0] — 2026-10-18
+
+### Fixed
+
+- **The torrent list froze past a few hundred torrents.** Every poll redrew
+  each torrent that had moved, one row at a time and twice over, across every
+  column and for rows off screen too, before the full redraw that followed
+  anyway. With ten thousand torrents sorted by upload speed that held the page
+  for 750 ms of every two seconds; it now takes about 50.
+- **One failed poll stopped the list refreshing for good.** Only a successful
+  answer scheduled the next one, so a timeout, a 502 or a server restart left
+  the list frozen until something was clicked or the page reloaded — and the
+  lost-connection handling, which waits for a third failure, never got one.
+  A failed poll is now retried on the usual timer.
+- **An answer that was not JSON did the same.** A proxy's login page once its
+  session expired, or an empty body, threw before either callback ran and left
+  the poll marked as in flight for ever. It is handled as a failure now.
+- **The Status tab threw on every poll until its template had loaded**, and on
+  every poll for good if it never did: it called a function that does not
+  exist.
+- **The Files tab could show the previous torrent's files**, when its answer
+  arrived after another torrent was selected, and then threw on every poll.
+  Clearing it also threw for a torrent with more than one top-level entry.
+- **Going back to All from a filter was not seen as a change.** The comparison
+  only looked one way, so `{}` equalled any filter.
+- **Removing hundreds of torrents at once locked the page**, renumbering every
+  row after each removal.
+- **A page left open leaked.** The Connection Manager kept asking every
+  host's status every two seconds after it was closed, one more chain for each
+  disconnect that answered late; the Add dialog kept every torrent it had ever
+  read, file tree and all; and logging in again while the event long poll was
+  still held started a second event loop beside the first.
+
+### Changed
+
+- **A filter click shows at once.** From the full list, picking a state,
+  label, tracker or owner, or Active, is drawn from the torrents already in
+  the browser — about 30 ms for ten thousand — and the server's answer
+  replaces it a round trip later. The search and the states only the daemon
+  can judge (Unregistered, Dead, the archive ones) still wait for it.
+- **The daemon's state sweep asks libtorrent for less.** Four times a second
+  it fetched every torrent's full status, accurate byte counters and
+  distributed copies included, to read the state; it now asks for the state
+  alone.
+- **Daemon frames are compressed at zlib's fastest level.** Every poll's
+  answer was compressed at the default level only to be decompressed at once,
+  usually on the same machine; it was a fifth of the daemon's time per poll.
+  Still zlib, so every Deluge client reads it as before.
+
 ## [1.10.8] — 2026-10-17
 
 ### Fixed

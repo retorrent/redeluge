@@ -410,6 +410,21 @@ impl Session {
             .collect()
     }
 
+    /// State, flags and error for every torrent, and nothing else.
+    ///
+    /// For a caller that only wants to know what each torrent is doing. The
+    /// full status asks libtorrent for the accurate byte counters and the
+    /// distributed copies, which walk each torrent's pieces on libtorrent's
+    /// own thread; a sweep four times a second has no use for either. Name,
+    /// save path, sizes and counters in what this returns are empty or zero.
+    pub fn all_torrent_states(&self) -> Vec<TorrentStatus> {
+        self.inner
+            .all_torrent_states()
+            .into_iter()
+            .map(TorrentStatus::from)
+            .collect()
+    }
+
     /// Whether this infohash names a torrent the session still holds.
     pub fn is_valid(&self, info_hash: &str) -> bool {
         self.inner.is_valid(info_hash)

@@ -367,6 +367,10 @@ pub mod ffi {
         /// The daemon polls every torrent on a timer, and one call per torrent
         /// is the difference between a cheap poll and an expensive one.
         fn all_torrent_status(&self) -> Vec<TorrentStatus>;
+        /// The same walk without the expensive queries: state, flags and
+        /// error only. Name, save path, file counts and the accurate
+        /// counters come back empty.
+        fn all_torrent_states(&self) -> Vec<TorrentStatus>;
         fn torrent_hashes(&self) -> Vec<String>;
         fn is_valid(&self, info_hash: &str) -> bool;
 
