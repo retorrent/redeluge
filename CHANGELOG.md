@@ -8,6 +8,18 @@ version the daemon reports to clients. It reported Deluge's `2.2.1` until then;
 a client that checks the version to decide whether it can speak to this daemon
 may refuse the new one.
 
+## [1.11.1] — 2026-10-21
+
+### Added
+
+- **A tracker rule removes inactive torrents.** Once a torrent of that
+  tracker, finished or not, has sent and received nothing for a set number of
+  hours (`remove_when_inactive`, `inactive_hours`, a day by default), it is
+  removed, with its files if `inactive_remove_data` says so. Opt in to
+  `inactive_low_availability` to only take those whose availability is under
+  1, so nothing the swarm could still finish is removed. Paused and queued
+  torrents are left alone, and a label that never removes still wins.
+
 ## [1.11.0] — 2026-10-18
 
 ### Fixed

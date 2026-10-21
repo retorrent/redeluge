@@ -220,6 +220,9 @@ Deluge.TrackerSettingsWindow = Ext.extend(Deluge.SectionedWindow, {
                 'is_finished',
                 'completed_time',
                 'time_added',
+                'time_since_transfer',
+                'distributed_copies',
+                'paused',
                 'total_wanted',
                 'save_path',
                 'label',
@@ -361,6 +364,28 @@ Deluge.TrackerSettingsWindow = Ext.extend(Deluge.SectionedWindow, {
                     _('{0} unfinished would be removed with their files if this tracker stays down for {1}.'),
                     this.torrents.length - finished.length,
                     ftime(options['remove_down_hours'] * 3600) || _('any time at all')
+                )
+            );
+        }
+        if (options['remove_when_inactive']) {
+            var idle = 0;
+            Ext.each(this.torrents, function (torrent) {
+                if (torrent['paused']) return;
+                var copies = Number(torrent['distributed_copies']) || 0;
+                // The daemon reports a seed's as 0 here, libtorrent as -1:
+                // a seed holds a full copy, so it is never scarce.
+                if (options['inactive_low_availability'] && (torrent['is_finished'] || copies >= 1)) return;
+                var since = Number(torrent['time_since_transfer']);
+                if (since < 0) since = now - (Number(torrent['time_added']) || now);
+                if (since >= options['inactive_hours'] * 3600) idle++;
+            });
+            lines.push(
+                String.format(
+                    options['inactive_remove_data']
+                        ? _('{0} inactive for {1} would be removed with their files.')
+                        : _('{0} inactive for {1} would be removed, their files kept.'),
+                    idle,
+                    ftime(options['inactive_hours'] * 3600) || _('any time at all')
                 )
             );
         }
@@ -854,6 +879,39 @@ Deluge.TrackerSettingsWindow.RULES = [
                 fieldLabel: _('Down for:'),
                 width: 220,
                 value: 24,
+            },
+        ],
+    },
+    {
+        key: 'remove_when_inactive',
+        section: _('Inactive'),
+        title: _('Remove inactive torrents'),
+        boxLabel: _('Remove torrents that have stopped transferring'),
+        note: _(
+            'Finished or not, once nothing has been sent or received for this long. Paused and queued torrents are left alone, and a label that refuses removals still wins.'
+        ),
+        fields: [
+            {
+                name: 'inactive_hours',
+                xtype: 'durationfield',
+                fieldLabel: _('Inactive for:'),
+                width: 220,
+                value: 24,
+            },
+            {
+                name: 'inactive_low_availability',
+                xtype: 'checkbox',
+                hideLabel: true,
+                boxLabel: _('Only when availability is under 1 (nobody has a full copy)'),
+            },
+            {
+                name: 'inactive_remove_data',
+                xtype: 'checkbox',
+                hideLabel: true,
+                boxLabel: _('Delete the downloaded files as well'),
+                warn: _(
+                    'The files will be deleted from disk. There is no undo, and nothing else is asked first.'
+                ),
             },
         ],
     },

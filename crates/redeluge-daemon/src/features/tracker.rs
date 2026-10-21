@@ -92,6 +92,24 @@ pub struct Options {
     #[serde(default = "a_day")]
     pub remove_down_hours: f64,
 
+    /// Remove a torrent, finished or not, that has neither sent nor received
+    /// a byte for this long. Paused and queued torrents are left alone: they
+    /// were not given the chance.
+    #[serde(default)]
+    pub remove_when_inactive: bool,
+
+    #[serde(default = "a_day")]
+    pub inactive_hours: f64,
+
+    /// Delete its files along with it.
+    #[serde(default)]
+    pub inactive_remove_data: bool,
+
+    /// Only when the swarm does not hold a full copy either (availability
+    /// under 1), so what is removed is what could not be finished anyway.
+    #[serde(default)]
+    pub inactive_low_availability: bool,
+
     // -------------------------------------------------------------- blocking
     /// Refuse this tracker's torrents: each is put on the banned list and
     /// removed once its *arr has been told, with its files if it had not
@@ -184,6 +202,10 @@ impl Default for Options {
             remove_data: false,
             remove_when_down: false,
             remove_down_hours: 24.0,
+            remove_when_inactive: false,
+            inactive_hours: 24.0,
+            inactive_remove_data: false,
+            inactive_low_availability: false,
             block: false,
             auto_move: false,
             move_path: String::new(),
@@ -217,6 +239,10 @@ impl Options {
             remove_data: self.remove_data,
             remove_when_down: self.remove_when_down,
             remove_down_hours: hours(self.remove_down_hours),
+            remove_when_inactive: self.remove_when_inactive,
+            inactive_hours: hours(self.inactive_hours),
+            inactive_remove_data: self.inactive_remove_data,
+            inactive_low_availability: self.inactive_low_availability,
             block: self.block,
             auto_move: self.auto_move,
             move_path: self.move_path.trim().to_owned(),
@@ -244,6 +270,7 @@ impl Options {
     pub fn acts(&self) -> bool {
         self.removes()
             || self.remove_when_down
+            || self.remove_when_inactive
             || self.block
             || self.moves()
             || self.labels()
@@ -422,6 +449,35 @@ pub fn finished_at(completed_time: i64, added_time: i64, destructive: bool) -> f
         return 0.0;
     }
     added_time as f64
+}
+
+/// Whether the inactivity rule takes this torrent.
+///
+/// Inactive is no payload either way, the more recent of the two, and since
+/// it was added when nothing ever moved. `copies` is libtorrent's distributed
+/// copies, negative when it is not computed, which it is not for a seed: a
+/// seed holds a full copy, so it never counts as unavailable.
+pub fn inactive_due(
+    options: &Options,
+    since_download: i64,
+    since_upload: i64,
+    added_time: i64,
+    copies: f32,
+    now: f64,
+) -> bool {
+    if !options.remove_when_inactive {
+        return false;
+    }
+    if options.inactive_low_availability && !(0.0..1.0).contains(&copies) {
+        return false;
+    }
+    let added = if added_time > 0 {
+        added_time as f64
+    } else {
+        0.0
+    };
+    super::archive::idle_seconds(since_download, since_upload, added, now)
+        .is_some_and(|idle| idle >= options.inactive_hours * HOUR)
 }
 
 /// When a rule measured from this moment comes due.
@@ -639,6 +695,52 @@ mod tests {
         assert!(!due(-1.0, 9_999_999.0, 0.0));
         // And nothing to count down to, rather than a date in 1970.
         assert_eq!(due_at(0.0, 24.0), 0.0);
+    }
+
+    #[test]
+    fn an_inactive_torrent_is_removed_once_its_wait_is_up() {
+        let now = 10_000_000.0;
+        let rule = Options {
+            remove_when_inactive: true,
+            inactive_hours: 2.0,
+            ..Options::default()
+        };
+        assert!(rule.acts());
+        let hour = HOUR as i64;
+
+        // The more recent transfer is what counts, either way.
+        assert!(inactive_due(&rule, 3 * hour, 2 * hour, 1, 0.5, now));
+        assert!(!inactive_due(&rule, 3 * hour, 60, 1, 0.5, now));
+        // Never moved a byte: measured from when it was added.
+        assert!(inactive_due(
+            &rule,
+            -1,
+            -1,
+            (now as i64) - 2 * hour,
+            0.5,
+            now
+        ));
+        assert!(!inactive_due(&rule, -1, -1, (now as i64) - 60, 0.5, now));
+        // Neither known: nothing to measure from.
+        assert!(!inactive_due(&rule, -1, -1, 0, 0.5, now));
+
+        // Off is off.
+        let off = Options {
+            remove_when_inactive: false,
+            ..rule.clone()
+        };
+        assert!(!inactive_due(&off, 3 * hour, 3 * hour, 1, 0.0, now));
+
+        // The availability check: only when the swarm lacks a full copy, and
+        // never for a seed, whose copies libtorrent reports as -1.
+        let scarce = Options {
+            inactive_low_availability: true,
+            ..rule.clone()
+        };
+        assert!(inactive_due(&scarce, 3 * hour, 3 * hour, 1, 0.99, now));
+        assert!(!inactive_due(&scarce, 3 * hour, 3 * hour, 1, 1.0, now));
+        assert!(!inactive_due(&scarce, 3 * hour, 3 * hour, 1, -1.0, now));
+        assert!(inactive_due(&rule, 3 * hour, 3 * hour, 1, 2.0, now));
     }
 
     #[test]

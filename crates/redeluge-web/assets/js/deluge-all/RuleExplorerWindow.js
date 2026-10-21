@@ -231,6 +231,14 @@ Deluge.RuleExplorerWindow = Ext.extend(Ext.Window, {
             item(s, src.tracker, String.format(_('if the tracker is down for {0}'), hours(tracker.remove_down_hours)),
                 protect ? _('kept: its label never removes') : _('removed with its files'), protect ? 'rule' : 'danger');
         }
+        if (tracker && tracker.remove_when_inactive) {
+            item(s, src.tracker,
+                String.format(_('after {0} without transferring'), hours(tracker.inactive_hours)) +
+                    (tracker.inactive_low_availability ? _(', if availability is under 1') : ''),
+                protect ? _('kept: its label never removes')
+                    : tracker.inactive_remove_data ? _('removed with its files') : _('removed, files kept'),
+                protect ? 'rule' : 'danger');
+        }
         if (idle.enabled) {
             item(s, src.daemon, _('when idle while others are queued'), _('paused for a while so the queue moves'));
         }

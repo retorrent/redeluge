@@ -1273,6 +1273,7 @@ struct TrackerRemoval {
 enum Why {
     Finished,
     TrackerDown,
+    Inactive,
 }
 
 /// One pass over the library: what each tracker's rules have to say about it.
@@ -1463,6 +1464,31 @@ fn decide_tracker_work(
                 });
             }
         }
+        // Nothing sent or received for too long, finished or not.
+        else if !moving
+            && !status.is_paused
+            && tracker::inactive_due(
+                options,
+                status.time_since_download,
+                status.time_since_upload,
+                status.added_time,
+                status.distributed_copies,
+                now,
+            )
+        {
+            if labels.never_removes(&torrent.options.label) {
+                tracing::debug!(torrent = %id, label = %torrent.options.label,
+                    "a tracker rule is due to remove this for inactivity, and its label says not to");
+            } else {
+                work.removals.push(TrackerRemoval {
+                    id,
+                    name: status.name.clone(),
+                    host,
+                    with_data: options.inactive_remove_data,
+                    why: Why::Inactive,
+                });
+            }
+        }
     }
 
     work
@@ -1606,6 +1632,15 @@ async fn remove_for_tracker(core: &Core, removal: &TrackerRemoval, at: f64) {
             Why::TrackerDown => format!(
                 "{} has been down too long to finish this, removed with its files",
                 removal.host
+            ),
+            Why::Inactive => format!(
+                "{} says inactive torrents go, {}",
+                removal.host,
+                if with_data {
+                    "with their files"
+                } else {
+                    "keeping their files"
+                }
             ),
         },
         at,

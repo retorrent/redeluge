@@ -280,6 +280,10 @@ it rather than holding a row that no longer exists.
 |---|---|
 | `remove_when_down` | Remove a torrent that has **not** finished, with its files, once its tracker has been down long enough |
 | `remove_down_hours` | How long the tracker has to have been down. `24` by default |
+| `remove_when_inactive` | Remove a torrent, finished or not, that has sent and received nothing for long enough. Paused and queued torrents are not counted |
+| `inactive_hours` | How long without a transfer. `24` by default |
+| `inactive_remove_data` | Delete its files as well. Off by default |
+| `inactive_low_availability` | Only when availability is under 1: nobody in the swarm has a full copy |
 
 "Down" is the sidebar's red: every announce failing and none answering. The
 daemon checks every minute and keeps, per tracker, when it last went up or

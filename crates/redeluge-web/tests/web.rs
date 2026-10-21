@@ -405,11 +405,11 @@ fn every_delay_is_entered_as_days_and_hours() {
         text.contains("Ext.reg('durationfield'"),
         "the duration field is not in the bundle"
     );
-    // Four tracker rules, the label's stuck and archive rules and the
-    // daemon's own stuck rule: seven delays, none of them a lone hours box.
+    // Five tracker rules, the label's stuck and archive rules and the
+    // daemon's own stuck rule: eight delays, none of them a lone hours box.
     assert_eq!(
         text.matches("xtype: 'durationfield'").count(),
-        7,
+        8,
         "a delay went back to being entered in hours alone"
     );
 }
