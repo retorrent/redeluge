@@ -114,6 +114,7 @@ standard library only, and is in the image at
 | `RUST_LOG` | unset | What the binaries actually read. Wins over `DELUGE_LOGLEVEL`, and can name a module: `redeluge_daemon::features=debug` |
 | `PUID` / `PGID` | `1000` | Ownership of `/config` and `/downloads` |
 | `UMASK` | `022` | Umask for both processes |
+| `REDELUGE_DISK_IO` | `posix` | How libtorrent reads and writes files: `posix` (`pread`/`pwrite`, through the kernel's disk cache) or `mmap` (libtorrent 2.0's default: files mapped into the daemon's memory, which then counts in its RSS and the container's memory). Read at startup |
 
 Settings you change in the Web UI persist. The bootstrap only rewrites
 `default_daemon`, `interface`, `port` and `base` on each boot, so that container

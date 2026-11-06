@@ -52,6 +52,8 @@ pub mod ffi {
         enable_upnp: bool,
         enable_natpmp: bool,
         alert_queue_size: i32,
+        /// `pread`/`pwrite` instead of memory-mapping the files.
+        posix_disk_io: bool,
     }
 
     /// One libtorrent session setting, tagged with its type.

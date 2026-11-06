@@ -92,6 +92,12 @@ pub struct SessionSettings {
     pub enable_natpmp: bool,
     /// Alerts libtorrent buffers before it starts dropping them.
     pub alert_queue_size: i32,
+    /// Read and write with `pread`/`pwrite` rather than libtorrent 2.0's
+    /// default of memory-mapping every file. Mapped files count in the
+    /// daemon's resident memory, which then grows to fill whatever RAM is
+    /// free, and they behave worst on FUSE and network mounts, which is where
+    /// archived torrents live. Fixed for the life of the session.
+    pub posix_disk_io: bool,
 }
 
 impl Default for SessionSettings {
@@ -106,6 +112,7 @@ impl Default for SessionSettings {
             // Matches the Python daemon, which raised it from libtorrent's
             // default precisely because alerts were being lost.
             alert_queue_size: 10_000,
+            posix_disk_io: true,
         }
     }
 }
@@ -133,6 +140,7 @@ impl SessionSettings {
             enable_upnp: self.enable_upnp,
             enable_natpmp: self.enable_natpmp,
             alert_queue_size: self.alert_queue_size,
+            posix_disk_io: self.posix_disk_io,
         }
     }
 }

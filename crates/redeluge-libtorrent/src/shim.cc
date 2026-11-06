@@ -12,6 +12,7 @@
 #include <libtorrent/fingerprint.hpp>
 #include <libtorrent/ip_filter.hpp>
 #include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/posix_disk_io.hpp>
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/session_stats.hpp>
@@ -151,7 +152,13 @@ Session::Session(SessionConfig const& config) {
                    lt::alert_category::performance_warning |
                    lt::alert_category::file_progress);
 
-  session_ = std::make_unique<lt::session>(lt::session_params(pack));
+  lt::session_params params(pack);
+  // libtorrent 2.0 maps files into memory by default. The disk I/O backend can
+  // only be chosen here, when the session is built.
+  if (config.posix_disk_io) {
+    params.disk_io_constructor = lt::posix_disk_io_constructor;
+  }
+  session_ = std::make_unique<lt::session>(std::move(params));
 }
 
 Session::~Session() = default;

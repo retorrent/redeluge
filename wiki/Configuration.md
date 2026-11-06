@@ -135,7 +135,7 @@ acts on the value.
 | Key | Why there is no control |
 |---|---|
 | `enc_in_policy`, `enc_out_policy`, `enc_level` | Never passed to libtorrent |
-| `cache_size`, `cache_expiry` | libtorrent 2.0 has no disk cache; it maps files into memory instead |
+| `cache_size`, `cache_expiry` | libtorrent 2.0 has no disk cache of its own; the kernel's does the job. `REDELUGE_DISK_IO` chooses how files are read, see [Docker](Docker) |
 | `utpex` | libtorrent 2.0 has no setting for peer exchange |
 | `outgoing_ports`, `random_outgoing_ports` | No setting for the source port of an outgoing connection |
 | `force_proxy` | Dropped by libtorrent 2.0; the three "proxy this kind of connection" switches are what it meant |

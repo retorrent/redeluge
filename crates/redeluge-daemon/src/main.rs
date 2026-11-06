@@ -54,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // duplicate that logic in the one place it cannot be changed from.
     let settings = SessionSettings {
         user_agent: redeluge_daemon::features::identity::honest().user_agent,
+        posix_disk_io: posix_disk_io(std::env::var("REDELUGE_DISK_IO").ok().as_deref()),
         ..SessionSettings::default()
     };
     let manager = Manager::start(config_dir.clone(), settings, events.clone())?;
@@ -166,6 +167,29 @@ fn spawn_auth_watcher(core: Arc<Core>) {
     });
 }
 
+/// `REDELUGE_DISK_IO`: `posix` (the default) or `mmap`, libtorrent 2.0's own
+/// default. Anything else is a typo, and falls back to the default with a
+/// warning rather than refusing to start.
+fn posix_disk_io(value: Option<&str>) -> bool {
+    let value = value.map(str::trim).unwrap_or("");
+    let posix = match value.to_ascii_lowercase().as_str() {
+        "" | "posix" => true,
+        "mmap" => false,
+        _ => {
+            tracing::warn!(
+                value,
+                "REDELUGE_DISK_IO is neither posix nor mmap; using posix"
+            );
+            true
+        }
+    };
+    tracing::info!(
+        disk_io = if posix { "posix" } else { "mmap" },
+        "libtorrent disk I/O"
+    );
+    posix
+}
+
 fn config_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("DELUGE_CONFIG_DIR") {
         if !explicit.is_empty() {
@@ -180,5 +204,20 @@ fn config_dir() -> PathBuf {
     match std::env::var("HOME") {
         Ok(home) if !home.is_empty() => PathBuf::from(home).join(".config").join("deluge"),
         _ => PathBuf::from("/config"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::posix_disk_io;
+
+    #[test]
+    fn disk_io_defaults_to_posix_and_only_mmap_turns_it_off() {
+        assert!(posix_disk_io(None));
+        assert!(posix_disk_io(Some("")));
+        assert!(posix_disk_io(Some("posix")));
+        assert!(posix_disk_io(Some("typo")));
+        assert!(!posix_disk_io(Some("mmap")));
+        assert!(!posix_disk_io(Some(" MMAP ")));
     }
 }

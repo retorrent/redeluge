@@ -8,6 +8,21 @@ version the daemon reports to clients. It reported Deluge's `2.2.1` until then;
 a client that checks the version to decide whether it can speak to this daemon
 may refuse the new one.
 
+## [1.12.0] — 2026-11-06
+
+### Changed
+
+- **libtorrent no longer maps files into memory.** libtorrent 2.0 reads and
+  writes torrents by mapping every file into the daemon's memory, so whatever
+  it had seeded, downloaded or rechecked counted in the daemon's resident
+  memory, which grew to fill the free RAM, and in the container's in
+  `docker stats`. It was the worst case for archived torrents, whose files are
+  on an rclone mount: pages dropped under memory pressure were read back from
+  the remote. The daemon now uses plain `pread`/`pwrite`, the data goes through
+  the kernel's ordinary disk cache, and the daemon's memory is its own.
+  `REDELUGE_DISK_IO=mmap` puts back libtorrent's default; it is read once, at
+  startup.
+
 ## [1.11.1] — 2026-10-21
 
 ### Added
