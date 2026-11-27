@@ -58,6 +58,10 @@ pub struct WatchDir {
     /// happens to it. Empty for none.
     #[serde(default)]
     pub copy_to: String,
+    /// Look in the folders inside it too, a few levels down. Hidden folders
+    /// are skipped.
+    #[serde(default)]
+    pub recursive: bool,
 }
 
 fn yes() -> bool {
@@ -189,10 +193,40 @@ pub fn magnet_links(text: &str) -> Vec<String> {
 /// Not recursive, which is the plugin's behaviour: a watched directory is a
 /// drop box, not a tree to crawl.
 pub fn scan(directory: &Path) -> std::io::Result<Vec<Candidate>> {
+    scan_to(directory, 0)
+}
+
+/// The same, into the folders inside it as well, `MAX_DEPTH` levels down.
+pub fn scan_deep(directory: &Path) -> std::io::Result<Vec<Candidate>> {
+    scan_to(directory, MAX_DEPTH)
+}
+
+fn scan_to(directory: &Path, depth: usize) -> std::io::Result<Vec<Candidate>> {
     let mut found = Vec::new();
+    scan_into(directory, depth, &mut found)?;
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+/// How far down a recursive watch looks. Deep enough for a client's
+/// category folders, shallow enough that a watch pointed at `/` by mistake
+/// does not walk the disk.
+const MAX_DEPTH: usize = 4;
+
+fn scan_into(directory: &Path, depth: usize, found: &mut Vec<Candidate>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
+        if depth > 0 && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let hidden = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+            if !hidden {
+                // A folder that cannot be read is skipped, not the whole scan.
+                let _ = scan_into(&path, depth - 1, found);
+            }
+            continue;
+        }
         let Some(kind) = kind_of(&path) else {
             continue;
         };
@@ -206,8 +240,7 @@ pub fn scan(directory: &Path) -> std::io::Result<Vec<Candidate>> {
             size: metadata.len(),
         });
     }
-    found.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(found)
+    Ok(())
 }
 
 /// Remembers what each file looked like on the previous scan.
@@ -305,6 +338,25 @@ pub fn dispose(disposal: &Disposal, path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+mod deep_tests {
+    use super::*;
+
+    #[test]
+    fn a_recursive_watch_finds_files_in_folders_but_not_hidden_ones() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(dir.path().join("top.torrent"), b"x").unwrap();
+        std::fs::create_dir_all(dir.path().join("tv/new")).unwrap();
+        std::fs::write(dir.path().join("tv/new/deep.torrent"), b"x").unwrap();
+        std::fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+        std::fs::write(dir.path().join(".hidden/no.torrent"), b"x").unwrap();
+
+        assert_eq!(scan(dir.path()).unwrap().len(), 1);
+        let deep = scan_deep(dir.path()).unwrap();
+        assert_eq!(deep.len(), 2, "{deep:?}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -319,6 +371,7 @@ mod tests {
             after_add: AfterAdd::Rename,
             rename_extension: added(),
             copy_to: String::new(),
+            recursive: false,
         }
     }
 

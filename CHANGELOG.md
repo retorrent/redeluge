@@ -19,6 +19,46 @@ may refuse the new one.
   mount, rechecking after a restart blocked it, the Web UI showed "Lost
   Connection" and Sonarr/Radarr timed out. `mmap` is the default again;
   `REDELUGE_DISK_IO=posix` still selects the other back-end.
+- **The schedule's reduced limits survive saving a preference.** Any
+  `set_config` reapplied the full limits during a slow hour, until the next
+  change of state.
+- **A removal that libtorrent refuses no longer loses the torrent.** The
+  daemon forgot it even when it was still in the session, by hand or by rule.
+- **A feed's `.torrent` that could not be downloaded is tried again** on the
+  next pass instead of being marked seen. A `.magnet` file with some failed
+  links keeps those links and is retried; the ones that worked are not re-added.
+- **Move on completion checks the destination has room**, a gibibyte to spare,
+  as the tracker move does. Measured off the session thread.
+- **Leaving a label undoes what it imposed**: limits, queue and move options
+  go back to the configured defaults unless the new label sets them.
+- **Remove when the tracker is down** can keep the partial files
+  (`remove_down_data`, on by default as before).
+- A malformed `arr.json` is reported instead of read as empty.
+- The idle and stuck rules' clocks, and the activity history, survive a
+  restart (`state/clocks.json`, `state/activity.json`).
+- Logs no longer carry a notification URL (a Discord URL holds its token), a
+  block list URL, a watched file's path or a feed item's title.
+
+### Added
+
+- **Labels can remove like trackers**: finished after a delay, when the
+  tracker is down, when inactive, each with or without files, plus a minimum
+  seed time that protects finished torrents from every automatic removal.
+- **Seed time per label**: pause or remove once a torrent has seeded so long.
+- **Exemptions per label** from Pause Idle Downloads and from Free Space.
+- **Deluge's label `auto_add`**: a label claims the new torrents of the
+  trackers it lists. Its fields, and *Let the queue manage* and *First and
+  last pieces first*, are in the label window.
+- **The stalled-downloads rule per tracker**, between the label's and the
+  daemon's.
+- **Notifications** for what the rules do on their own, and per destination
+  filters on events, labels and trackers.
+- **Feed rules**: regular expressions, size bounds, one release per episode.
+- **Watched folders** can include their subfolders, and record what they add
+  in the activity history.
+- **Several block lists**, merged, in one URL field.
+- **Uploads at once per archive target**, under the global limit.
+- **Ban by name**: wildcard patterns banned on sight, from Banned Torrents.
 
 ## [1.12.0] — 2026-11-06
 

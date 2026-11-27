@@ -1525,6 +1525,7 @@ dependencies = [
  "redeluge-libtorrent",
  "redeluge-rencode",
  "redeluge-rpc",
+ "regex-lite",
  "reqwest",
  "ring",
  "rustls",

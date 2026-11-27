@@ -303,6 +303,16 @@ impl Core {
             // so it is a different answer every time it is called, and the
             // torrent add path calls it again on its own.
             settings.extend(prefs::identity_settings(&config));
+            // The schedule's reduced limits go over the configured ones, here
+            // rather than only when the hour changes: anything that reapplies
+            // the configuration (saving a preference) would otherwise lift
+            // them until the next change of state.
+            let schedule =
+                crate::features::scheduler::Settings::from_config(config.get("scheduler"));
+            let (weekday, hour) = crate::features::local_weekday_and_hour();
+            if schedule.state_at(weekday, hour) == crate::features::scheduler::State::Slow {
+                settings.extend(crate::features::slow_limits(&schedule));
+            }
             settings
         };
         let count = settings.len();
@@ -419,10 +429,10 @@ impl Core {
     pub async fn assign_label(&self, torrent_id: &str, label: &str) -> Result<(), RpcError> {
         let label = normalise_label(label);
 
+        let mut labels = self.labels().await;
         let options = if label.is_empty() {
             None
         } else {
-            let mut labels = self.labels().await;
             if labels.add(&label) {
                 self.store_labels(&labels).await?;
                 tracing::info!(%label, "label created because a torrent was put in it");
@@ -432,40 +442,52 @@ impl Core {
 
         let id = torrent_id.to_owned();
         let wanted = label.clone();
-        let known = self
+        let previous = self
             .manager
             .with(move |state| {
-                let Some(torrent) = state.torrents.get_mut(&id) else {
-                    return false;
-                };
-                torrent.options.label = wanted;
+                let torrent = state.torrents.get_mut(&id)?;
+                let previous = std::mem::replace(&mut torrent.options.label, wanted);
                 state.mark_dirty();
-                true
+                Some(previous)
             })
             .await
             .map_err(|err| RpcError::invalid_argument(err.to_string()))?;
 
-        if !known {
+        let Some(previous) = previous else {
             return Err(RpcError::new(
                 "InvalidTorrentError",
                 format!("no such torrent: {torrent_id}"),
             ));
-        }
+        };
 
-        if let Some(options) = options {
-            let changes = options.to_torrent_options();
-            if !changes.is_empty() {
-                self.apply_torrent_options(
-                    vec![torrent_id.to_owned()],
-                    Value::Dict(
-                        changes
-                            .into_iter()
-                            .map(|(key, value)| (Value::Str(key), json_to_value(&value)))
-                            .collect(),
-                    ),
-                )
-                .await?;
+        let changes = options
+            .map(|options| options.to_torrent_options())
+            .unwrap_or_default();
+        // What the label it leaves had imposed goes back to the defaults,
+        // unless the new label sets it again: a torrent taken out of a
+        // throttled label should not stay throttled.
+        let mut dict: Vec<(Value, Value)> = Vec::new();
+        if previous != label {
+            if let Some(old) = labels.options(&previous) {
+                let defaults = self.torrent_defaults().await;
+                for (key, _) in old.to_torrent_options() {
+                    if changes.iter().any(|(new, _)| *new == key) {
+                        continue;
+                    }
+                    if let Some(value) = default_option(&key, &defaults) {
+                        dict.push((Value::Str(key), value));
+                    }
+                }
             }
+        }
+        dict.extend(
+            changes
+                .into_iter()
+                .map(|(key, value)| (Value::Str(key), json_to_value(&value))),
+        );
+        if !dict.is_empty() {
+            self.apply_torrent_options(vec![torrent_id.to_owned()], Value::Dict(dict))
+                .await?;
         }
         Ok(())
     }
@@ -3701,11 +3723,15 @@ impl Core {
             self.manager
                 .with(move |state| {
                     let outcome = state.session.remove_torrent(&id, with_data);
-                    state.torrents.remove(&id);
-
-                    state.forget(&id);
-                    state.mark_dirty();
-                    let _ = state.save_state();
+                    // Forgotten only once libtorrent has let go of it.
+                    if outcome.is_ok() {
+                        state.torrents.remove(&id);
+                        state.forget(&id);
+                        state.mark_dirty();
+                        if let Err(err) = state.save_state() {
+                            tracing::warn!(error = %err, "could not write the torrent state");
+                        }
+                    }
                     outcome
                 })
                 .await
@@ -4698,4 +4724,25 @@ mod filter_tests {
     fn all_means_no_filter_on_that_field() {
         assert!(matches_filter(&status("Paused", 0, 0), &by_state("All")));
     }
+}
+
+/// A torrent option a label can set, at the value the configuration gives a
+/// torrent with no label. What a torrent goes back to when it leaves one.
+fn default_option(key: &str, defaults: &TorrentOptions) -> Option<Value> {
+    Some(match key {
+        "max_download_speed" => Value::Float64(defaults.max_download_speed),
+        "max_upload_speed" => Value::Float64(defaults.max_upload_speed),
+        "max_connections" => Value::Int(defaults.max_connections),
+        "max_upload_slots" => Value::Int(defaults.max_upload_slots),
+        "prioritize_first_last_pieces" => Value::Bool(defaults.prioritize_first_last),
+        "auto_managed" => Value::Bool(defaults.auto_managed),
+        "stop_at_ratio" => Value::Bool(defaults.stop_at_ratio),
+        "stop_ratio" => Value::Float64(defaults.stop_ratio),
+        "remove_at_ratio" => Value::Bool(defaults.remove_at_ratio),
+        "move_completed" => Value::Bool(defaults.move_completed),
+        "move_completed_path" => {
+            Value::Str(defaults.move_completed_path.clone().unwrap_or_default())
+        }
+        _ => return None,
+    })
 }

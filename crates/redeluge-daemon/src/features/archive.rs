@@ -49,6 +49,11 @@ pub struct Target {
     /// whether the mount answers.
     #[serde(default)]
     pub rc_url: String,
+    /// Torrents on their way into this target at once. Zero uses the
+    /// daemon-wide `max_uploads`: a slow remote can be held tighter than a
+    /// fast one.
+    #[serde(default)]
+    pub max_uploads: u32,
 }
 
 /// The `archive` key of `core.conf`.
@@ -119,6 +124,7 @@ impl Settings {
                 name: target.name.trim().to_owned(),
                 path: target.path.trim().trim_end_matches('/').to_owned(),
                 rc_url: target.rc_url.trim().trim_end_matches('/').to_owned(),
+                max_uploads: target.max_uploads,
             })
             .collect()
     }

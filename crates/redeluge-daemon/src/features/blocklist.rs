@@ -176,6 +176,28 @@ pub fn parse(text: &str) -> Result<(Format, Import), Error> {
     Ok((format, import))
 }
 
+/// Several downloaded lists as one, in PeerGuardian form: each unpacked and
+/// read in its own format, so a gzipped `.p2p` and a zipped eMule `.dat` can be
+/// used together. One list is passed through untouched.
+pub fn merge(lists: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+    if let [one] = lists {
+        return Ok(one.clone());
+    }
+    let mut out = String::new();
+    for bytes in lists {
+        let plain = decompress(bytes)?;
+        let text = match String::from_utf8(plain) {
+            Ok(text) => text,
+            Err(err) => err.as_bytes().iter().map(|&b| b as char).collect(),
+        };
+        let (_, import) = parse(&text)?;
+        for (start, end) in import.ranges {
+            out.push_str(&format!("merged:{start}-{end}\n"));
+        }
+    }
+    Ok(out.into_bytes())
+}
+
 /// The largest a list may unpack to.
 ///
 /// A zip declares its uncompressed size before anything is read, so a bomb is
@@ -364,6 +386,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The lists to fetch: `url` may hold several, separated by spaces,
+    /// commas or new lines.
+    pub fn urls(&self) -> Vec<String> {
+        self.url
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub fn from_config(value: Option<&Json>) -> Self {
         match value {
             // The nulls come out first: `serde` fills in a key that is
@@ -400,6 +432,26 @@ impl Settings {
     /// Where the downloaded copy is kept.
     pub fn cache_path(config_dir: &Path) -> PathBuf {
         config_dir.join("blocklist.cache")
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn two_lists_of_two_formats_are_read_as_one() {
+        let p2p = b"Org:1.2.3.4-1.2.3.9\n".to_vec();
+        let dat = b"5.6.7.0 - 5.6.7.255 , 000 , Other\n".to_vec();
+        let merged = merge(&[p2p, dat]).expect("merged");
+        let (_, import) = parse(std::str::from_utf8(&merged).unwrap()).expect("parsed");
+        assert_eq!(import.ranges.len(), 2);
+
+        let settings = Settings {
+            url: "https://a.example/one.gz, https://b.example/two.zip\nhttps://c".into(),
+            ..Settings::default()
+        };
+        assert_eq!(settings.urls().len(), 3);
     }
 }
 

@@ -114,6 +114,7 @@ Deluge.BannedWindow = Ext.extend(Ext.Window, {
             ],
         });
 
+        this.addButton(_('Ban by name…'), this.onPatterns, this);
         this.addButton(_('Send to *arr'), this.onSend, this);
         this.addButton(_('Unban'), this.onUnban, this);
         this.addButton(_('Refresh'), this.load, this);
@@ -124,6 +125,40 @@ Deluge.BannedWindow = Ext.extend(Ext.Window, {
 
     onClose: function () {
         this.hide();
+    },
+
+    /**
+     * The name patterns banned on sight. Kept in the tracker settings, beside
+     * the blocked trackers, so the whole dictionary is read and written back.
+     */
+    onPatterns: function () {
+        deluge.client.core.get_config_value('tracker', {
+            success: function (settings) {
+                settings = settings || {};
+                Ext.MessageBox.prompt(
+                    _('Ban by name'),
+                    _(
+                        'One pattern per line. * stands for anything and case does not matter, as in feed rules. A torrent whose name matches is banned as soon as its name is known: held, its *arr told, then removed.'
+                    ),
+                    function (button, text) {
+                        if (button !== 'ok') return;
+                        settings['ban_names'] = (text || '')
+                            .split('\n')
+                            .map(function (line) {
+                                return line.trim();
+                            })
+                            .filter(function (line) {
+                                return line.length > 0;
+                            });
+                        deluge.client.core.set_config({ tracker: settings });
+                    },
+                    this,
+                    true,
+                    (settings['ban_names'] || []).join('\n')
+                );
+            },
+            scope: this,
+        });
     },
 
     load: function () {

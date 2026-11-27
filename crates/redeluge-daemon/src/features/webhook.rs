@@ -66,6 +66,9 @@ pub enum Trigger {
     /// none of them renders a state machine.
     TrackerDown,
     TrackerUp,
+    /// A rule of the daemon's did something on its own: removed, moved,
+    /// paused, archived, banned. What the activity window shows, pushed.
+    Rule,
     /// Sent by the Send Test button, so a URL can be checked before it matters.
     Test,
 }
@@ -78,6 +81,7 @@ impl Trigger {
             Self::Added => "added",
             Self::TrackerDown => "tracker_down",
             Self::TrackerUp => "tracker_up",
+            Self::Rule => "rule",
             Self::Test => "test",
         }
     }
@@ -89,6 +93,7 @@ impl Trigger {
             Self::Added => "Torrent added",
             Self::TrackerDown => "Tracker down",
             Self::TrackerUp => "Tracker back up",
+            Self::Rule => "A rule acted",
             Self::Test => "redeluge test message",
         }
     }
@@ -100,6 +105,8 @@ impl Trigger {
             Self::Finished | Self::TrackerUp => 0x2E_CC_71,
             Self::Error | Self::TrackerDown => 0xE7_4C_3C,
             Self::Added => 0x34_98_DB,
+            // Orange.
+            Self::Rule => 0xE6_7E_22,
             Self::Test => 0x95_A5_A6,
         }
     }
@@ -112,6 +119,7 @@ impl Trigger {
             Self::Added => &["inbox_tray"],
             Self::TrackerDown => &["warning"],
             Self::TrackerUp => &["arrow_up"],
+            Self::Rule => &["robot"],
             Self::Test => &["bell"],
         }
     }
@@ -151,9 +159,42 @@ pub struct Endpoint {
     /// how Discord works.
     #[serde(default)]
     pub token: String,
+
+    /// Only these events, by [`Trigger::as_str`] name (`tracker` covers both
+    /// edges). Empty is every event the settings ask for.
+    #[serde(default)]
+    pub events: Vec<String>,
+    /// Only torrents in these labels. Empty is every label.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Only torrents on, or outages of, these trackers (a domain covers its
+    /// subdomains). Empty is every tracker.
+    #[serde(default)]
+    pub trackers: Vec<String>,
 }
 
 impl Endpoint {
+    /// Whether this destination wants this event about this torrent.
+    pub fn accepts(&self, trigger: Trigger, notice: &Notice) -> bool {
+        if trigger == Trigger::Test {
+            return true;
+        }
+        let name = if trigger.is_tracker() {
+            "tracker"
+        } else {
+            trigger.as_str()
+        };
+        let listed = |list: &[String], value: &str, suffix: bool| {
+            let value = value.to_ascii_lowercase();
+            list.iter().any(|wanted| {
+                let wanted = wanted.trim().to_ascii_lowercase();
+                value == wanted || (suffix && value.ends_with(&format!(".{wanted}")))
+            })
+        };
+        (self.events.is_empty() || listed(&self.events, name, false))
+            && (self.labels.is_empty() || listed(&self.labels, &notice.label, false))
+            && (self.trackers.is_empty() || listed(&self.trackers, &notice.tracker, true))
+    }
     pub fn service(&self) -> Option<Kind> {
         Kind::parse(&self.kind)
     }
@@ -197,6 +238,11 @@ pub struct Settings {
     #[serde(default)]
     pub on_tracker: bool,
 
+    /// What the rules do on their own. Off by default: on a library with
+    /// removal rules it is one message per torrent removed.
+    #[serde(default)]
+    pub on_rules: bool,
+
     #[serde(default = "fifteen")]
     pub timeout: u64,
     #[serde(default = "three")]
@@ -236,6 +282,7 @@ impl Default for Settings {
             on_error: yes(),
             on_added: false,
             on_tracker: false,
+            on_rules: false,
             timeout: fifteen(),
             try_times: three(),
             test: false,
@@ -278,6 +325,7 @@ impl Settings {
             Trigger::Error => self.on_error,
             Trigger::Added => self.on_added,
             Trigger::TrackerDown | Trigger::TrackerUp => self.on_tracker,
+            Trigger::Rule => self.on_rules,
             Trigger::Test => true,
         }
     }
@@ -581,7 +629,44 @@ mod tests {
             kind: kind.to_owned(),
             url: url.to_owned(),
             token: String::new(),
+            events: Vec::new(),
+            labels: Vec::new(),
+            trackers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_destination_can_narrow_what_it_hears() {
+        let notice = Notice {
+            label: "tv".into(),
+            tracker: "tracker.example.org".into(),
+            ..Notice::default()
+        };
+        let all = endpoint("discord", "https://example.com/hook");
+        assert!(all.accepts(Trigger::Finished, &notice));
+
+        let only_rules = Endpoint {
+            events: vec!["rule".into()],
+            ..all.clone()
+        };
+        assert!(only_rules.accepts(Trigger::Rule, &notice));
+        assert!(!only_rules.accepts(Trigger::Finished, &notice));
+
+        let movies = Endpoint {
+            labels: vec!["movies".into()],
+            ..all.clone()
+        };
+        assert!(!movies.accepts(Trigger::Finished, &notice));
+
+        let tracker = Endpoint {
+            trackers: vec!["example.org".into()],
+            ..all.clone()
+        };
+        assert!(
+            tracker.accepts(Trigger::Finished, &notice),
+            "a domain covers its subdomains"
+        );
+        assert!(movies.accepts(Trigger::Test, &notice), "a test always goes");
     }
 
     #[test]

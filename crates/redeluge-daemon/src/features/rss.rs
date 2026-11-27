@@ -68,6 +68,20 @@ pub struct Rule {
     pub paused: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// `contains` and `excludes` are regular expressions rather than
+    /// wildcard patterns. Case is still ignored.
+    #[serde(default)]
+    pub regex: bool,
+    /// Size bounds in MiB, from what the feed says the item weighs. Zero is
+    /// no bound. An item whose feed gives no size is not held back by them.
+    #[serde(default)]
+    pub min_size_mb: f64,
+    #[serde(default)]
+    pub max_size_mb: f64,
+    /// Take one release per episode (`S01E02`, `1x02`), whichever comes
+    /// first: the 1080p and the 720p of the same thing are one download.
+    #[serde(default)]
+    pub one_per_episode: bool,
 }
 
 fn yes() -> bool {
@@ -87,6 +101,10 @@ impl Default for Rule {
             // On when it is made: a rule somebody has just added is one they
             // are about to fill in, not one they want ignored.
             enabled: true,
+            regex: false,
+            min_size_mb: 0.0,
+            max_size_mb: 0.0,
+            one_per_episode: false,
         }
     }
 }
@@ -100,13 +118,33 @@ impl Rule {
         if !self.feed.trim().is_empty() && !self.feed.eq_ignore_ascii_case(feed.trim()) {
             return false;
         }
-        if !matches(&self.contains, title) {
+        let matching = |pattern: &str| {
+            if self.regex {
+                regex_lite::RegexBuilder::new(pattern.trim())
+                    .case_insensitive(true)
+                    .build()
+                    .is_ok_and(|re| re.is_match(title))
+            } else {
+                matches(pattern, title)
+            }
+        };
+        if !matching(&self.contains) {
             return false;
         }
-        if !self.excludes.trim().is_empty() && matches(&self.excludes, title) {
+        if !self.excludes.trim().is_empty() && matching(&self.excludes) {
             return false;
         }
         true
+    }
+
+    /// Whether an item of this many bytes is inside the rule's bounds. An
+    /// unknown size (zero) always is.
+    pub fn fits(&self, size: i64) -> bool {
+        const MIB: f64 = 1024.0 * 1024.0;
+        let mib = size as f64 / MIB;
+        size <= 0
+            || ((self.min_size_mb <= 0.0 || mib >= self.min_size_mb)
+                && (self.max_size_mb <= 0.0 || mib <= self.max_size_mb))
     }
 }
 
@@ -181,6 +219,28 @@ impl Settings {
     }
 }
 
+/// The episode a release title names, as `s01e02`: `S01E02` and `1x02` alike.
+/// Nothing for a title that names none, which a per-episode rule then takes
+/// as it would any other.
+pub fn episode_of(title: &str) -> Option<String> {
+    let re = regex_lite::Regex::new(r"(?i)\bs(\d{1,3})[ ._-]?e(\d{1,4})\b|\b(\d{1,2})x(\d{2,3})\b")
+        .expect("a valid pattern");
+    let found = re.captures(title)?;
+    let season = found
+        .get(1)
+        .or_else(|| found.get(3))?
+        .as_str()
+        .parse::<u32>()
+        .ok()?;
+    let episode = found
+        .get(2)
+        .or_else(|| found.get(4))?
+        .as_str()
+        .parse::<u32>()
+        .ok()?;
+    Some(format!("s{season:02}e{episode:02}"))
+}
+
 /// Whether a title matches a pattern.
 ///
 /// Case-insensitive, with `*` standing for any run of characters. Not a
@@ -218,6 +278,8 @@ pub struct Item {
     pub title: String,
     /// What to add: a `.torrent` address or a magnet link.
     pub link: String,
+    /// What the feed says it weighs, in bytes. Zero when it does not say.
+    pub size: i64,
 }
 
 /// The items a feed body offers, in the order it lists them.
@@ -243,13 +305,29 @@ pub fn items(body: &str) -> Vec<Item> {
         let id = text_of(&block, "guid")
             .or_else(|| text_of(&block, "id"))
             .unwrap_or_else(|| link.clone());
+        // An enclosure's length, or a Torznab size attribute.
+        let size = attribute_of(&block, "enclosure", "length")
+            .and_then(|length| length.trim().parse::<i64>().ok())
+            .or_else(|| torznab_size(&block))
+            .unwrap_or(0);
         out.push(Item {
             id: id.trim().to_owned(),
             title: title.trim().to_owned(),
             link: link.trim().to_owned(),
+            size,
         });
     }
     out
+}
+
+/// `<torznab:attr name="size" value="…"/>`, which indexers use instead of an
+/// enclosure length.
+fn torznab_size(block: &str) -> Option<i64> {
+    let at = block.find("name=\"size\"")?;
+    let rest = &block[at..];
+    let value = rest.find("value=\"")? + "value=\"".len();
+    let end = rest[value..].find('"')?;
+    rest[value..value + end].trim().parse().ok()
 }
 
 /// The inside of every `<tag>...</tag>` in the body.
@@ -344,12 +422,30 @@ fn unescape(text: &str) -> String {
 pub struct Seen {
     #[serde(default)]
     pub feeds: BTreeMap<String, Vec<String>>,
+    /// Episodes each per-episode rule has taken, by rule name.
+    #[serde(default)]
+    pub episodes: BTreeMap<String, Vec<String>>,
 }
 
 /// Ids remembered per feed.
 pub const SEEN_PER_FEED: usize = 500;
 
 impl Seen {
+    /// Whether a per-episode rule already took this episode.
+    pub fn has_episode(&self, rule: &str, episode: &str) -> bool {
+        self.episodes
+            .get(rule)
+            .is_some_and(|taken| taken.iter().any(|known| known == episode))
+    }
+
+    pub fn take_episode(&mut self, rule: &str, episode: &str) {
+        let taken = self.episodes.entry(rule.to_owned()).or_default();
+        taken.push(episode.to_owned());
+        if taken.len() > SEEN_PER_FEED {
+            taken.remove(0);
+        }
+    }
+
     pub fn knows(&self, feed: &str, id: &str) -> bool {
         self.feeds
             .get(feed)
@@ -420,6 +516,51 @@ impl Seen {
         {
             tracing::warn!(error = %err, "could not write the rss record");
         }
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn an_episode_is_named_the_same_whichever_way_a_release_writes_it() {
+        assert_eq!(
+            episode_of("Show.Name.S01E02.1080p.WEB"),
+            Some("s01e02".into())
+        );
+        assert_eq!(episode_of("Show Name 1x02 720p"), Some("s01e02".into()));
+        assert_eq!(episode_of("Show.Name.S01.E02.720p"), Some("s01e02".into()));
+        assert_eq!(episode_of("A.Film.2024.1080p"), None);
+    }
+
+    #[test]
+    fn a_rule_can_be_a_regular_expression_and_bound_the_size() {
+        let rule = Rule {
+            contains: r"show\.name\.s\d+e\d+".into(),
+            regex: true,
+            min_size_mb: 100.0,
+            max_size_mb: 2000.0,
+            ..Rule::default()
+        };
+        assert!(rule.takes("feed", "SHOW.NAME.S01E02.1080p"));
+        assert!(!rule.takes("feed", "Show Name S01E02"));
+        assert!(rule.fits(500 * 1024 * 1024));
+        assert!(!rule.fits(50 * 1024 * 1024));
+        assert!(!rule.fits(3000 * 1024 * 1024));
+        assert!(rule.fits(0), "a feed that gives no size is not held back");
+    }
+
+    #[test]
+    fn a_size_comes_from_the_enclosure_or_torznab() {
+        let body = r#"<rss><channel>
+            <item><title>A</title><enclosure url="http://x/a.torrent" length="1234"/></item>
+            <item><title>B</title><link>http://x/b.torrent</link>
+              <torznab:attr name="size" value="5678"/></item>
+        </channel></rss>"#;
+        let items = items(body);
+        assert_eq!(items[0].size, 1234);
+        assert_eq!(items[1].size, 5678);
     }
 }
 
@@ -532,6 +673,7 @@ mod tests {
             save_path: String::new(),
             paused: false,
             enabled: true,
+            ..Rule::default()
         };
 
         assert!(rule.takes("tracker", "Winter.Harbour.S02E04.1080p.WEB-DL"));

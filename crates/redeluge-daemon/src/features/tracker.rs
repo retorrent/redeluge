@@ -92,6 +92,29 @@ pub struct Options {
     #[serde(default = "a_day")]
     pub remove_down_hours: f64,
 
+    /// Delete the partial files with it. On by default, which is what this
+    /// rule always did, and what a download with no tracker is worth.
+    #[serde(default = "yes")]
+    pub remove_down_data: bool,
+
+    /// The rule for downloads that never start, for this tracker's torrents.
+    /// Same fields as a label's; a label's own rule still wins over this one,
+    /// and this one over the daemon's.
+    #[serde(default)]
+    pub apply_stuck: bool,
+    #[serde(default)]
+    pub stuck_hours: f64,
+    #[serde(default)]
+    pub stuck_max_progress: f64,
+    #[serde(default = "pause")]
+    pub stuck_action: String,
+    #[serde(default)]
+    pub stuck_label: String,
+    #[serde(default = "yes")]
+    pub stuck_remove_data: bool,
+    #[serde(default)]
+    pub stuck_dead_only: bool,
+
     /// Remove a torrent, finished or not, that has neither sent nor received
     /// a byte for this long. Paused and queued torrents are left alone: they
     /// were not given the chance.
@@ -187,6 +210,9 @@ fn a_day() -> f64 {
 fn yes() -> bool {
     true
 }
+fn pause() -> String {
+    "pause".to_owned()
+}
 fn minus_one() -> i64 {
     -1
 }
@@ -202,6 +228,14 @@ impl Default for Options {
             remove_data: false,
             remove_when_down: false,
             remove_down_hours: 24.0,
+            remove_down_data: true,
+            apply_stuck: false,
+            stuck_hours: 0.0,
+            stuck_max_progress: 0.0,
+            stuck_action: pause(),
+            stuck_label: String::new(),
+            stuck_remove_data: true,
+            stuck_dead_only: false,
             remove_when_inactive: false,
             inactive_hours: 24.0,
             inactive_remove_data: false,
@@ -225,6 +259,18 @@ impl Default for Options {
 }
 
 impl Options {
+    /// This tracker's rule for downloads that never start, if it has one.
+    pub fn stuck_rule(&self) -> Option<super::stuck::Rule> {
+        self.apply_stuck.then(|| super::stuck::Rule {
+            hours: self.stuck_hours,
+            max_progress: self.stuck_max_progress,
+            action: super::stuck::Action::parse(&self.stuck_action),
+            label: crate::core::normalise_label(self.stuck_label.trim()),
+            remove_data: self.stuck_remove_data,
+            dead_only: self.stuck_dead_only,
+        })
+    }
+
     /// Bounded, because these come from a client.
     ///
     /// A negative delay would be read as "already due" by the comparison
@@ -239,6 +285,14 @@ impl Options {
             remove_data: self.remove_data,
             remove_when_down: self.remove_when_down,
             remove_down_hours: hours(self.remove_down_hours),
+            remove_down_data: self.remove_down_data,
+            apply_stuck: self.apply_stuck,
+            stuck_hours: hours(self.stuck_hours),
+            stuck_max_progress: self.stuck_max_progress,
+            stuck_action: self.stuck_action.clone(),
+            stuck_label: self.stuck_label.trim().to_owned(),
+            stuck_remove_data: self.stuck_remove_data,
+            stuck_dead_only: self.stuck_dead_only,
             remove_when_inactive: self.remove_when_inactive,
             inactive_hours: hours(self.inactive_hours),
             inactive_remove_data: self.inactive_remove_data,
@@ -360,6 +414,11 @@ pub struct Settings {
     /// rule is set on the row somebody right-clicked, and that row is a host.
     #[serde(default)]
     pub trackers: BTreeMap<String, Options>,
+    /// Names to ban on sight, whatever the tracker: the feeds' wildcard
+    /// patterns (`*` for anything, case ignored). A torrent whose name matches
+    /// is held, its *arr told, and removed like any other banned torrent.
+    #[serde(default)]
+    pub ban_names: Vec<String>,
 }
 
 impl Settings {
@@ -391,6 +450,7 @@ impl Settings {
                 .iter()
                 .map(|(host, options)| (host.clone(), options.sane()))
                 .collect(),
+            ban_names: self.ban_names.clone(),
         }
     }
 
@@ -414,6 +474,11 @@ impl Settings {
     /// behind it is a status sweep of the whole library.
     pub fn any_rule(&self) -> bool {
         self.trackers.values().any(Options::acts)
+    }
+
+    /// Whether any tracker has its own rule for downloads that never start.
+    pub fn any_stuck_rule(&self) -> bool {
+        self.trackers.values().any(|options| options.apply_stuck)
     }
 }
 
@@ -517,6 +582,30 @@ pub fn room_to_move(free: i64, size: i64, same_filesystem: bool) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn removing_when_down_keeps_deleting_files_unless_told_not_to() {
+        // An entry saved before the switch existed means what it always did.
+        let settings = Settings::from_config(Some(&json!({"trackers": {"t.example": {
+            "remove_when_down": true
+        }}})));
+        assert!(
+            settings
+                .options("t.example")
+                .expect("the entry")
+                .remove_down_data
+        );
+
+        let settings = Settings::from_config(Some(&json!({"trackers": {"t.example": {
+            "remove_when_down": true, "remove_down_data": false
+        }}})));
+        assert!(
+            !settings
+                .options("t.example")
+                .expect("the entry")
+                .remove_down_data
+        );
+    }
 
     #[test]
     fn a_daemon_nobody_has_configured_does_nothing() {

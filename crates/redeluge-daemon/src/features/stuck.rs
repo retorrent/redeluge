@@ -51,7 +51,10 @@ const MAX_HOURS: f64 = 87_600.0;
 const HOUR: f64 = 3600.0;
 
 /// When a torrent last had bytes arrive, in its own active seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Kept across restarts in `state/clocks.json`: `active_time` is in the resume
+/// data, so a mark taken before a restart still means the same thing after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mark {
     /// What `total_done` was when this mark was taken.
     pub done: i64,

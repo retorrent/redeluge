@@ -62,8 +62,18 @@ Deluge.LabelSettingsWindow = Ext.extend(Deluge.SectionedWindow, {
         this.fields.max_upload_slots = bandwidth.add(
             this.spinner(_('Maximum upload slots:'), 0)
         );
+        this.fields.prioritize_first_last = bandwidth.add({
+            xtype: 'checkbox',
+            hideLabel: true,
+            boxLabel: _('Download the first and last pieces first'),
+        });
 
         var seeding = this.group('apply_queue', _('Seeding rules'), _('Seeding'));
+        this.fields.is_auto_managed = seeding.add({
+            xtype: 'checkbox',
+            hideLabel: true,
+            boxLabel: _('Let the queue manage these torrents'),
+        });
         this.fields.stop_at_ratio = seeding.add({
             xtype: 'checkbox',
             hideLabel: true,
@@ -209,6 +219,134 @@ Deluge.LabelSettingsWindow = Ext.extend(Deluge.SectionedWindow, {
                 'When Archive is off for this label, its torrents that are on an archive are moved back to its completed folder (or the download folder), one at a time and only if there is room. Off, they stay on the archive and keep seeding from there.'
             ),
             style: 'display: block; margin: 2px 0 6px 0; opacity: 0.72;',
+        });
+
+        // The tracker rules' three removals, for a label. No switch over the
+        // box: each line is its own switch, as in the tracker window.
+        var removal = this.addSection(_('Auto remove')).add({
+            xtype: 'fieldset',
+            cls: 'x-deluge-option-group',
+            title: _('Remove automatically'),
+            autoHeight: true,
+            labelWidth: 170,
+        });
+        var line = function (name, caption) {
+            this.fields[name] = removal.add({
+                xtype: 'checkbox',
+                hideLabel: true,
+                boxLabel: caption,
+                handler: this.onSwitched,
+                scope: this,
+            });
+        };
+        var hours = function (name, caption) {
+            this.fields[name] = removal.add({
+                xtype: 'durationfield',
+                fieldLabel: caption,
+                width: 220,
+            });
+        };
+        line.call(this, 'auto_remove', _('Finished torrents, after a while'));
+        hours.call(this, 'remove_after_hours', _('Wait this long:'));
+        line.call(this, 'remove_data', _('Delete their files as well'));
+        line.call(this, 'remove_when_down', _('Downloads whose tracker is down'));
+        hours.call(this, 'remove_down_hours', _('Down for:'));
+        line.call(this, 'remove_down_data', _('Delete the partial files as well'));
+        line.call(this, 'remove_when_inactive', _('Torrents that stopped transferring'));
+        hours.call(this, 'inactive_hours', _('Inactive for:'));
+        line.call(this, 'inactive_low_availability', _('Only when nobody has a full copy'));
+        line.call(this, 'inactive_remove_data', _('Delete their files as well'));
+        hours.call(this, 'min_seed_hours', _('Never before seeding:'));
+        removal.add({
+            xtype: 'label',
+            text: _(
+                'The same rules as a tracker’s, for this label. A tracker’s own rule is asked first. “Never before seeding” protects finished torrents from every automatic removal until they have seeded that long, tracker rules included. Never remove, below, turns all of this off.'
+            ),
+            style: 'display: block; margin: 2px 0 0 0; opacity: 0.72;',
+        });
+
+        var seedTime = this.group(
+            'apply_seed_time',
+            _('Stop seeding after a while'),
+            _('Seed time')
+        );
+        this.fields.seed_hours = seedTime.add({
+            xtype: 'durationfield',
+            fieldLabel: _('Seeded for:'),
+            width: 220,
+        });
+        this.fields.seed_action = seedTime.add({
+            xtype: 'combo',
+            fieldLabel: _('Then:'),
+            labelSeparator: '',
+            width: 220,
+            mode: 'local',
+            triggerAction: 'all',
+            editable: false,
+            valueField: 'id',
+            displayField: 'text',
+            value: 'pause',
+            store: new Ext.data.ArrayStore({
+                idIndex: 0,
+                fields: ['id', 'text'],
+                data: [
+                    ['pause', _('Pause it')],
+                    ['remove', _('Remove it')],
+                ],
+            }),
+            listeners: { select: this.onSwitched, scope: this },
+        });
+        this.fields.seed_remove_data = seedTime.add({
+            xtype: 'checkbox',
+            hideLabel: true,
+            boxLabel: _('Delete its files as well'),
+        });
+        seedTime.add({
+            xtype: 'label',
+            text: _(
+                'Counted in time spent seeding, which does not run while a torrent is paused.'
+            ),
+            style: 'display: block; margin: 2px 0 6px 0; opacity: 0.72;',
+        });
+
+        var exempt = this.addSection(_('Exemptions')).add({
+            xtype: 'fieldset',
+            cls: 'x-deluge-option-group',
+            title: _('Left alone by'),
+            autoHeight: true,
+            labelWidth: 170,
+        });
+        this.fields.exempt_idle_pause = exempt.add({
+            xtype: 'checkbox',
+            hideLabel: true,
+            boxLabel: _('Pause Idle Downloads'),
+        });
+        this.fields.exempt_disk_space = exempt.add({
+            xtype: 'checkbox',
+            hideLabel: true,
+            boxLabel: _('Free Space (the disk can then fill up)'),
+        });
+
+        var auto = this.addSection(_('Auto label')).add({
+            xtype: 'fieldset',
+            cls: 'x-deluge-option-group',
+            title: _('Put new torrents in this label'),
+            autoHeight: true,
+            labelWidth: 170,
+        });
+        this.fields.auto_add = auto.add({
+            xtype: 'checkbox',
+            hideLabel: true,
+            boxLabel: _('When they announce to one of these trackers'),
+            handler: this.onSwitched,
+            scope: this,
+        });
+        this.fields.auto_add_trackers = auto.add({
+            xtype: 'textarea',
+            hideLabel: true,
+            width: 300,
+            height: 70,
+            emptyText: _('one tracker per line, e.g. tracker.example.org'),
         });
 
         // Not a group either: it governs nothing, it refuses. A switch with
@@ -496,9 +634,16 @@ Deluge.LabelSettingsWindow = Ext.extend(Deluge.SectionedWindow, {
             var value = options[name];
 
             if (field.getXType() === 'checkbox') {
-                field.setValue(value === true);
+                // Absent means the daemon's default, which is on for a few.
+                field.setValue(
+                    value === undefined
+                        ? Deluge.LabelSettingsWindow.DEFAULTS[name] === true
+                        : value === true
+                );
             } else if (Deluge.LabelSettingsWindow.isNumber(field.getXType())) {
                 field.setValue(Deluge.number(value, this.defaultOf(name)));
+            } else if (Ext.isArray(value)) {
+                field.setValue(value.join('\n'));
             } else {
                 // A stored blank is a real answer for a path or a label, and
                 // no answer at all for the action combo. The defaults say
@@ -541,6 +686,33 @@ Deluge.LabelSettingsWindow = Ext.extend(Deluge.SectionedWindow, {
             );
         }
 
+        var lines = {
+            auto_remove: ['remove_after_hours', 'remove_data'],
+            remove_when_down: ['remove_down_hours', 'remove_down_data'],
+            remove_when_inactive: [
+                'inactive_hours',
+                'inactive_low_availability',
+                'inactive_remove_data',
+            ],
+            auto_add: ['auto_add_trackers'],
+        };
+        for (var key in lines) {
+            var ticked = this.fields[key].getValue() === true;
+            Ext.each(
+                lines[key],
+                function (name) {
+                    this.fields[name].setDisabled(!ticked);
+                },
+                this
+            );
+        }
+        if (this.fields.seed_action) {
+            this.fields.seed_remove_data.setDisabled(
+                this.fields.apply_seed_time.getValue() !== true ||
+                    this.fields.seed_action.getValue() !== 'remove'
+            );
+        }
+
         if (this.stuckWarning) {
             var on = this.fields.apply_stuck.getValue() === true;
             var removing = this.fields.stuck_action.getValue() === 'remove';
@@ -571,6 +743,15 @@ Deluge.LabelSettingsWindow = Ext.extend(Deluge.SectionedWindow, {
                 options[name] = field.getValue() || '';
             }
         }
+        // A list in the options, one per line here.
+        options['auto_add_trackers'] = (options['auto_add_trackers'] || '')
+            .split(/[\n,]+/)
+            .map(function (host) {
+                return host.trim();
+            })
+            .filter(function (host) {
+                return host.length > 0;
+            });
         // The plugin keeps these two together, and the path is meaningless
         // without the switch that turns moving on.
         options['move_completed'] = options['apply_move_completed'];
@@ -662,8 +843,15 @@ Deluge.LabelSettingsWindow.GROUPS = {
         'max_upload_speed',
         'max_connections',
         'max_upload_slots',
+        'prioritize_first_last',
     ],
-    apply_queue: ['stop_at_ratio', 'stop_ratio', 'remove_at_ratio'],
+    apply_queue: [
+        'is_auto_managed',
+        'stop_at_ratio',
+        'stop_ratio',
+        'remove_at_ratio',
+    ],
+    apply_seed_time: ['seed_hours', 'seed_action', 'seed_remove_data'],
     apply_move_completed: ['move_completed_path'],
     apply_stuck: [
         'stuck_hours',
@@ -695,6 +883,15 @@ Deluge.LabelSettingsWindow.DEFAULTS = {
     // The gentle action, matching the daemon: the one that deletes has to be
     // chosen rather than arrived at.
     stuck_action: 'pause',
+    remove_after_hours: 0,
+    remove_down_hours: 24,
+    inactive_hours: 24,
+    min_seed_hours: 0,
+    seed_hours: 0,
+    seed_action: 'pause',
+    // On unless turned off, as in the tracker window.
+    remove_down_data: true,
+    stuck_remove_data: true,
 };
 
 /**

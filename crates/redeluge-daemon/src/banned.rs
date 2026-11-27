@@ -169,6 +169,7 @@ pub fn ban(state: &mut SessionState, hash: &str, reason: &str, sends: bool, now:
 pub fn enforce(
     state: &mut SessionState,
     blocked_trackers: &BTreeSet<String>,
+    banned_names: &[String],
     sends: &dyn Fn(&str) -> bool,
     now: f64,
 ) -> Found {
@@ -185,17 +186,23 @@ pub fn enforce(
             let trackers = state.tracker_list(&status, false);
             let announced = crate::torrent::current_tracker(&status.current_tracker, &trackers);
             let host = crate::torrent::tracker_host(&announced);
-            if !blocked_trackers.contains(&host) {
+            // A name matches only once there is one: a magnet has none yet.
+            let pattern = (status.has_metadata && !status.name.is_empty())
+                .then(|| {
+                    banned_names
+                        .iter()
+                        .find(|pattern| crate::features::rss::matches(pattern, &status.name))
+                })
+                .flatten();
+            let reason = if blocked_trackers.contains(&host) {
+                format!("its tracker {host} is blocked")
+            } else if let Some(pattern) = pattern {
+                format!("its name matches the banned pattern {pattern}")
+            } else {
                 continue;
-            }
+            };
             let label = state.torrents[&hash].options.label.clone();
-            ban(
-                state,
-                &hash,
-                &format!("its tracker {host} is blocked"),
-                sends(&label),
-                now,
-            );
+            ban(state, &hash, &reason, sends(&label), now);
             changed = true;
         }
 

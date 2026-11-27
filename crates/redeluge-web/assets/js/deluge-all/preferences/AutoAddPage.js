@@ -74,6 +74,7 @@ Deluge.preferences.AutoAdd = Ext.extend(Ext.Panel, {
                 { name: 'after_add', type: 'string' },
                 { name: 'rename_extension', type: 'string' },
                 { name: 'copy_to', type: 'string' },
+                { name: 'recursive', type: 'bool' },
             ],
         });
 
@@ -131,6 +132,13 @@ Deluge.preferences.AutoAdd = Ext.extend(Ext.Panel, {
                     header: _('Paused'),
                     dataIndex: 'add_paused',
                     width: 56,
+                    renderer: this.renderTick,
+                    editor: { xtype: 'checkbox' },
+                },
+                {
+                    header: _('Subfolders'),
+                    dataIndex: 'recursive',
+                    width: 70,
                     renderer: this.renderTick,
                     editor: { xtype: 'checkbox' },
                 },
@@ -200,6 +208,7 @@ Deluge.preferences.AutoAdd = Ext.extend(Ext.Panel, {
                 after_add: 'rename',
                 rename_extension: '.added',
                 copy_to: '',
+                recursive: false,
             })
         );
     },
@@ -236,6 +245,7 @@ Deluge.preferences.AutoAdd = Ext.extend(Ext.Panel, {
                 Ext.value(dir['after_add'], 'rename'),
                 Ext.value(dir['rename_extension'], '.added'),
                 Ext.value(dir['copy_to'], ''),
+                dir['recursive'] === true,
             ];
         });
         this.store.loadData(rows);
@@ -262,6 +272,7 @@ Deluge.preferences.AutoAdd = Ext.extend(Ext.Panel, {
                 after_add: record.get('after_add') || 'rename',
                 rename_extension: record.get('rename_extension') || '.added',
                 copy_to: record.get('copy_to') || '',
+                recursive: record.get('recursive') === true,
             });
         });
 

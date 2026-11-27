@@ -150,6 +150,60 @@ pub struct Options {
     #[serde(default)]
     pub never_remove: bool,
 
+    // ------------------------------------------------ removal, as trackers
+    /// The tracker rules' three removals, for a label: a finished torrent
+    /// after a delay, a download whose tracker has been down too long, and a
+    /// torrent that stopped transferring. Same fields, same meaning, as in
+    /// `tracker.rs`; a tracker's own rule is asked first. `never_remove`
+    /// turns all three off.
+    #[serde(default)]
+    pub auto_remove: bool,
+    #[serde(default)]
+    pub remove_after_hours: f64,
+    #[serde(default)]
+    pub remove_data: bool,
+    #[serde(default)]
+    pub remove_when_down: bool,
+    #[serde(default = "a_day")]
+    pub remove_down_hours: f64,
+    #[serde(default = "yes")]
+    pub remove_down_data: bool,
+    #[serde(default)]
+    pub remove_when_inactive: bool,
+    #[serde(default = "a_day")]
+    pub inactive_hours: f64,
+    #[serde(default)]
+    pub inactive_remove_data: bool,
+    #[serde(default)]
+    pub inactive_low_availability: bool,
+
+    // ---------------------------------------------------------- seed time
+    /// Stop or remove a finished torrent once it has seeded this long, counted
+    /// in libtorrent's seeding time, which does not run while it is paused.
+    #[serde(default)]
+    pub apply_seed_time: bool,
+    #[serde(default)]
+    pub seed_hours: f64,
+    /// `pause` or `remove`.
+    #[serde(default = "pause")]
+    pub seed_action: String,
+    #[serde(default)]
+    pub seed_remove_data: bool,
+    /// No rule of the daemon's removes a finished torrent of this label before
+    /// it has seeded this long: a private tracker's minimum, say. Zero is no
+    /// minimum.
+    #[serde(default)]
+    pub min_seed_hours: f64,
+
+    // ---------------------------------------------------------- exemptions
+    /// Never paused by the idle-download rule.
+    #[serde(default)]
+    pub exempt_idle_pause: bool,
+    /// Never paused by the disk-space rule. The disk can still fill: this is
+    /// for a label somebody would rather see fail than wait.
+    #[serde(default)]
+    pub exempt_disk_space: bool,
+
     /// Keep these torrents out of the list until somebody asks for them.
     ///
     /// Not something the label does to its torrents: nothing is paused, moved
@@ -160,9 +214,9 @@ pub struct Options {
     #[serde(default)]
     pub hide_by_default: bool,
 
-    /// Deluge's rule for labelling a torrent by its tracker. Stored and
-    /// reported so a client that sets it does not lose it; nothing acts on it
-    /// yet, and [`Settings::unapplied`] says so out loud.
+    /// Deluge's rule for labelling a torrent by its tracker: a new torrent
+    /// with no label, announcing to one of `auto_add_trackers`, is put in this
+    /// label. See [`Settings::auto_label_for`].
     #[serde(default)]
     pub auto_add: bool,
     #[serde(default)]
@@ -180,6 +234,9 @@ fn two() -> f64 {
 }
 fn yes() -> bool {
     true
+}
+fn a_day() -> f64 {
+    24.0
 }
 fn pause() -> String {
     "pause".to_owned()
@@ -214,6 +271,23 @@ impl Default for Options {
             archive_after_hours: 0.0,
             restore_local: false,
             never_remove: false,
+            auto_remove: false,
+            remove_after_hours: 0.0,
+            remove_data: false,
+            remove_when_down: false,
+            remove_down_hours: 24.0,
+            remove_down_data: true,
+            remove_when_inactive: false,
+            inactive_hours: 24.0,
+            inactive_remove_data: false,
+            inactive_low_availability: false,
+            apply_seed_time: false,
+            seed_hours: 0.0,
+            seed_action: pause(),
+            seed_remove_data: false,
+            min_seed_hours: 0.0,
+            exempt_idle_pause: false,
+            exempt_disk_space: false,
             hide_by_default: false,
             auto_add: false,
             auto_add_trackers: Vec::new(),
@@ -293,6 +367,43 @@ impl Options {
     /// `None` means the daemon's rule applies to this label's torrents. The
     /// way a label keeps them is `never_remove`, which the sweep turns into a
     /// pause.
+    /// This label's removal rules, in the shape the tracker rules take, or
+    /// nothing when none is on or the label forbids removals.
+    pub fn removal_rule(&self) -> Option<super::tracker::Options> {
+        if self.never_remove
+            || !(self.auto_remove || self.remove_when_down || self.remove_when_inactive)
+        {
+            return None;
+        }
+        Some(
+            super::tracker::Options {
+                auto_remove: self.auto_remove,
+                remove_after_hours: self.remove_after_hours,
+                remove_data: self.remove_data,
+                remove_when_down: self.remove_when_down,
+                remove_down_hours: self.remove_down_hours,
+                remove_down_data: self.remove_down_data,
+                remove_when_inactive: self.remove_when_inactive,
+                inactive_hours: self.inactive_hours,
+                inactive_remove_data: self.inactive_remove_data,
+                inactive_low_availability: self.inactive_low_availability,
+                ..super::tracker::Options::default()
+            }
+            .sane(),
+        )
+    }
+
+    /// The seed-time limit, in seconds, and whether reaching it removes
+    /// (with or without files) rather than pauses.
+    pub fn seed_limit(&self) -> Option<(i64, Option<bool>)> {
+        if !self.apply_seed_time || self.seed_hours.is_nan() || self.seed_hours < 0.0 {
+            return None;
+        }
+        let remove =
+            (self.seed_action == "remove" && !self.never_remove).then_some(self.seed_remove_data);
+        Some(((self.seed_hours * 3600.0) as i64, remove))
+    }
+
     pub fn stuck_rule(&self) -> Option<super::stuck::Rule> {
         self.apply_stuck.then(|| super::stuck::Rule {
             hours: self.stuck_hours,
@@ -406,27 +517,62 @@ impl Settings {
             .is_some_and(|options| options.never_remove)
     }
 
-    /// Whether any label at all throws away downloads that never start.
-    ///
-    /// Checked before the sweep walks the library, because nothing configured
-    /// is the normal case and a status pass over three thousand torrents once
-    /// a minute is not free.
+    /// Whether the idle-download rule leaves this label's torrents alone.
+    pub fn exempt_from_idle(&self, label: &str) -> bool {
+        self.options(label)
+            .is_some_and(|options| options.exempt_idle_pause)
+    }
+
+    /// Whether the disk-space rule leaves this label's torrents alone.
+    pub fn exempt_from_space(&self, label: &str) -> bool {
+        self.options(label)
+            .is_some_and(|options| options.exempt_disk_space)
+    }
+
+    /// How long this label's finished torrents must seed before any rule of
+    /// the daemon's removes them, in seconds.
+    pub fn min_seed_secs(&self, label: &str) -> i64 {
+        self.options(label).map_or(0, |options| {
+            (options.min_seed_hours.max(0.0) * 3600.0) as i64
+        })
+    }
+
     /// Whether any label has its archive switch on, with a target or not.
     pub fn any_archive_rule(&self) -> bool {
         self.labels.values().any(|options| options.apply_archive)
     }
 
+    /// Whether any label has a rule the tracker sweep carries out: removal,
+    /// seed time, or labelling new torrents by tracker.
+    pub fn any_sweep_rule(&self) -> bool {
+        self.labels.values().any(|options| {
+            options.removal_rule().is_some() || options.seed_limit().is_some() || options.auto_add
+        })
+    }
+
+    /// Whether any label at all throws away downloads that never start.
+    ///
+    /// Checked before the sweep walks the library, because nothing configured
+    /// is the normal case and a status pass over three thousand torrents once
+    /// a minute is not free.
     pub fn any_stuck_rule(&self) -> bool {
         self.labels.values().any(Options::removes_stuck)
     }
 
-    /// The options this build stores and does not yet act on.
+    /// The label a new torrent goes in by its tracker: Deluge's `auto_add`.
     ///
-    /// Kept as a function rather than a comment so the answer is checkable: a
-    /// setting that is read back exactly as it was written, and does nothing,
-    /// is the thing this project has spent its time removing.
-    pub fn unapplied() -> &'static [&'static str] {
-        &["auto_add", "auto_add_trackers"]
+    /// A tracker listed as `example.org` takes its subdomains too, the way
+    /// the sidebar groups them. The first label, by name, that lists it.
+    pub fn auto_label_for(&self, host: &str) -> Option<&str> {
+        let host = host.to_ascii_lowercase();
+        self.labels.iter().find_map(|(name, options)| {
+            let listed = options.auto_add
+                && options.auto_add_trackers.iter().any(|wanted| {
+                    let wanted = wanted.trim().to_ascii_lowercase();
+                    !wanted.is_empty() && (host == wanted || host.ends_with(&format!(".{wanted}")))
+                });
+            listed.then_some(name.as_str())
+        })
     }
 }
 
@@ -434,6 +580,22 @@ impl Settings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_label_claims_the_new_torrents_of_the_trackers_it_lists() {
+        let settings = Settings::from_config(Some(&json!({"labels": {
+            "tv": {"auto_add": true, "auto_add_trackers": ["Example.org"]},
+            "off": {"auto_add": false, "auto_add_trackers": ["other.net"]},
+        }})));
+        assert_eq!(settings.auto_label_for("tracker.example.org"), Some("tv"));
+        assert_eq!(settings.auto_label_for("example.org"), Some("tv"));
+        assert_eq!(settings.auto_label_for("notexample.org"), None);
+        assert_eq!(
+            settings.auto_label_for("other.net"),
+            None,
+            "its switch is off"
+        );
+    }
 
     #[test]
     fn a_label_that_refuses_removal_says_so_by_name() {

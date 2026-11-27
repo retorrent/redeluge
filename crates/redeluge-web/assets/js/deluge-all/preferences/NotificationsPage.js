@@ -77,6 +77,14 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
             boxLabel: _('A tracker stopped answering, and when it answers again'),
             ctCls: 'x-deluge-indent-checkbox',
         });
+        this.rulesBox = fieldset.add({
+            xtype: 'checkbox',
+            hideLabel: true,
+            boxLabel: _(
+                'A rule acted on its own (removed, moved, paused, archived, banned)'
+            ),
+            ctCls: 'x-deluge-indent-checkbox',
+        });
 
         this.store = new Ext.data.ArrayStore({
             fields: [
@@ -84,6 +92,10 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
                 { name: 'kind', type: 'string' },
                 { name: 'url', type: 'string' },
                 { name: 'token', type: 'string' },
+                // Comma-separated here, lists in the settings. Empty is all.
+                { name: 'events', type: 'string' },
+                { name: 'labels', type: 'string' },
+                { name: 'trackers', type: 'string' },
             ],
         });
 
@@ -150,6 +162,27 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
                         return value ? '••••••' : '';
                     },
                 },
+                {
+                    header: _('Events'),
+                    dataIndex: 'events',
+                    width: 90,
+                    editor: { xtype: 'textfield' },
+                    renderer: this.renderAll,
+                },
+                {
+                    header: _('Labels'),
+                    dataIndex: 'labels',
+                    width: 80,
+                    editor: { xtype: 'textfield' },
+                    renderer: this.renderAll,
+                },
+                {
+                    header: _('Trackers'),
+                    dataIndex: 'trackers',
+                    width: 90,
+                    editor: { xtype: 'textfield' },
+                    renderer: this.renderAll,
+                },
             ],
             bbar: [
                 {
@@ -183,12 +216,16 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
         this.add({
             xtype: 'label',
             text: _(
-                'Discord takes a channel webhook URL. ntfy takes the topic URL you would open in the app. Gotify takes the server URL and an application token. Webhook posts one JSON object to anything else.'
+                'Discord takes a channel webhook URL. ntfy takes the topic URL you would open in the app. Gotify takes the server URL and an application token. Webhook posts one JSON object to anything else. Events, Labels and Trackers narrow what one destination hears, comma-separated, blank for all. Events are finished, error, added, tracker and rule.'
             ),
             style: 'display: block; margin: 0 0 8px 0; opacity: 0.72;',
         });
 
         this.on('show', this.onPageShow, this);
+    },
+
+    renderAll: function (value) {
+        return value ? Ext.util.Format.htmlEncode(value) : _('all');
     },
 
     renderTick: function (value) {
@@ -204,6 +241,9 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
                 kind: 'discord',
                 url: '',
                 token: '',
+                events: '',
+                labels: '',
+                trackers: '',
             })
         );
     },
@@ -262,6 +302,7 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
         this.errorBox.setValue(settings['on_error'] !== false);
         this.addedBox.setValue(settings['on_added'] === true);
         this.trackerBox.setValue(settings['on_tracker'] === true);
+        this.rulesBox.setValue(settings['on_rules'] === true);
         this.result.setText(settings['last_test'] || '');
         // Kept and written back rather than dropped: neither has a control
         // here, and set_config replaces the whole dictionary, so a value
@@ -275,6 +316,9 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
                 Ext.value(end['kind'], 'discord'),
                 Ext.value(end['url'], ''),
                 Ext.value(end['token'], ''),
+                (end['events'] || []).join(', '),
+                (end['labels'] || []).join(', '),
+                (end['trackers'] || []).join(', '),
             ];
         });
         this.store.loadData(rows);
@@ -290,6 +334,16 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
         // that back would delete every destination.
         if (!this.loaded) return;
 
+        var list = function (text) {
+            return (text || '')
+                .split(',')
+                .map(function (item) {
+                    return item.trim();
+                })
+                .filter(function (item) {
+                    return item.length > 0;
+                });
+        };
         var endpoints = [];
         this.store.each(function (record) {
             var url = (record.get('url') || '').trim();
@@ -300,6 +354,9 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
                 kind: record.get('kind') || 'discord',
                 url: url,
                 token: record.get('token') || '',
+                events: list(record.get('events')),
+                labels: list(record.get('labels')),
+                trackers: list(record.get('trackers')),
             });
         });
 
@@ -310,6 +367,7 @@ Deluge.preferences.Notifications = Ext.extend(Ext.Panel, {
                 on_error: this.errorBox.getValue() === true,
                 on_added: this.addedBox.getValue() === true,
                 on_tracker: this.trackerBox.getValue() === true,
+                on_rules: this.rulesBox.getValue() === true,
                 endpoints: endpoints,
                 timeout: Ext.value(this.timeout, 15),
                 try_times: Ext.value(this.tryTimes, 3),

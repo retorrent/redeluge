@@ -37,7 +37,7 @@ Deluge.preferences.Archive = Ext.extend(Ext.form.FormPanel, {
         fieldset.add({
             xtype: 'label',
             text: _(
-                'One target per line: name | mount path | rclone rc URL. The rc URL is optional (http://user:password@host:5572); with it, redeluge knows when an upload has finished. Each label chooses its target in its own settings.'
+                'One target per line: name | mount path | rclone rc URL | uploads at once. The rc URL is optional (http://user:password@host:5572); with it, redeluge knows when an upload has finished. The last part is optional too: it holds a slow target to fewer uploads than the limit below. Each label chooses its target in its own settings.'
             ),
             style: 'display: block; margin-bottom: 6px; opacity: 0.72;',
         });
@@ -116,7 +116,8 @@ Deluge.preferences.Archive = Ext.extend(Ext.form.FormPanel, {
                         targets
                             .map(function (t) {
                                 var parts = [t.name, t.path];
-                                if (t.rc_url) parts.push(t.rc_url);
+                                if (t.rc_url || t.max_uploads) parts.push(t.rc_url || '');
+                                if (t.max_uploads) parts.push(String(t.max_uploads));
                                 return parts.join(' | ');
                             })
                             .join('\n')
@@ -258,7 +259,13 @@ Deluge.preferences.Archive = Ext.extend(Ext.form.FormPanel, {
                 return part.trim();
             });
             if (parts.length < 2 || !parts[0] || !parts[1]) return;
-            targets.push({ name: parts[0], path: parts[1], rc_url: parts[2] || '' });
+            targets.push({
+                name: parts[0],
+                path: parts[1],
+                rc_url: parts[2] || '',
+                // Its own limit on uploads at once; blank uses the one below.
+                max_uploads: Math.max(0, Math.round(Deluge.number(parts[3], 0))),
+            });
         });
         deluge.client.core.set_config(
             {

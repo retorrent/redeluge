@@ -152,6 +152,10 @@ Deluge.preferences.Rss = Ext.extend(Ext.form.FormPanel, {
                 { name: 'label', type: 'string' },
                 { name: 'save_path', type: 'string' },
                 { name: 'paused', type: 'bool' },
+                { name: 'regex', type: 'bool' },
+                { name: 'min_size_mb', type: 'float' },
+                { name: 'max_size_mb', type: 'float' },
+                { name: 'one_per_episode', type: 'bool' },
             ],
         });
 
@@ -219,6 +223,34 @@ Deluge.preferences.Rss = Ext.extend(Ext.form.FormPanel, {
                     renderer: this.renderTick,
                     editor: { xtype: 'checkbox' },
                 },
+                {
+                    header: _('Regex'),
+                    dataIndex: 'regex',
+                    width: 48,
+                    renderer: this.renderTick,
+                    editor: { xtype: 'checkbox' },
+                },
+                {
+                    header: _('Min MiB'),
+                    dataIndex: 'min_size_mb',
+                    width: 60,
+                    renderer: this.renderSize,
+                    editor: { xtype: 'numberfield', minValue: 0 },
+                },
+                {
+                    header: _('Max MiB'),
+                    dataIndex: 'max_size_mb',
+                    width: 60,
+                    renderer: this.renderSize,
+                    editor: { xtype: 'numberfield', minValue: 0 },
+                },
+                {
+                    header: _('1 per episode'),
+                    dataIndex: 'one_per_episode',
+                    width: 80,
+                    renderer: this.renderTick,
+                    editor: { xtype: 'checkbox' },
+                },
             ],
             bbar: [
                 {
@@ -239,12 +271,16 @@ Deluge.preferences.Rss = Ext.extend(Ext.form.FormPanel, {
         this.add({
             xtype: 'label',
             text: _(
-                'A pattern is what you would type while looking at the titles in a feed: * stands for anything, case does not matter, and the parts have to appear in the order you wrote them. Winter.Harbour*1080p takes the 1080p ones and leaves the rest. A rule that names no feed applies to all of them, and the first rule that wants an item is the one that gets it.'
+                'A pattern is what you would type while looking at the titles in a feed: * stands for anything, case does not matter, and the parts have to appear in the order you wrote them. Winter.Harbour*1080p takes the 1080p ones and leaves the rest. A rule that names no feed applies to all of them, and the first rule that wants an item is the one that gets it. Tick Regex to write both patterns as regular expressions instead. Min and Max MiB bound the size the feed gives (an item with no size passes). 1 per episode takes the first release of each S01E02 and skips the others.'
             ),
             style: 'display: block; margin: 2px 0 0 0; opacity: 0.72;',
         });
 
         this.on('show', this.onPageShow, this);
+    },
+
+    renderSize: function (value) {
+        return value > 0 ? String(value) : '<span style="opacity:0.6">-</span>';
     },
 
     renderTick: function (value) {
@@ -276,6 +312,10 @@ Deluge.preferences.Rss = Ext.extend(Ext.form.FormPanel, {
                 label: '',
                 save_path: '',
                 paused: false,
+                regex: false,
+                min_size_mb: 0,
+                max_size_mb: 0,
+                one_per_episode: false,
             })
         );
     },
@@ -454,6 +494,10 @@ Deluge.preferences.Rss = Ext.extend(Ext.form.FormPanel, {
                     rule['label'] || '',
                     rule['save_path'] || '',
                     rule['paused'] === true,
+                    rule['regex'] === true,
+                    Deluge.number(rule['min_size_mb'], 0),
+                    Deluge.number(rule['max_size_mb'], 0),
+                    rule['one_per_episode'] === true,
                 ];
             })
         );
@@ -484,6 +528,10 @@ Deluge.preferences.Rss = Ext.extend(Ext.form.FormPanel, {
                 label: String(record.get('label') || '').trim(),
                 save_path: String(record.get('save_path') || '').trim(),
                 paused: record.get('paused') === true,
+                regex: record.get('regex') === true,
+                min_size_mb: Deluge.number(record.get('min_size_mb'), 0),
+                max_size_mb: Deluge.number(record.get('max_size_mb'), 0),
+                one_per_episode: record.get('one_per_episode') === true,
             });
         });
 

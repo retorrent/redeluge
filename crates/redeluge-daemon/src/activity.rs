@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the daemon did without being asked.
 //!
-//! Seven things in this daemon act on their own: the queue's share-ratio rule,
-//! the idle rule, the disk-space rule, the schedule, a tracker's rules for
-//! labelling, moving and removing, and a label's rule for downloads that never
-//! start. Three of them move or delete files. Until
-//! this existed, the only trace any of them left was a line in the log, which
-//! on a container install means `docker logs` and knowing to look.
+//! Every rule that acts on its own writes here: the share ratio, idle
+//! downloads, free space, the schedule, a tracker's and a label's rules, feeds,
+//! watched directories, the block list and the archive. Several of them move
+//! or delete files. Until this existed, the only trace any of them left was a
+//! line in the log, which on a container install means `docker logs` and
+//! knowing to look.
 //!
 //! So they write here as well. A short history, in memory, newest first, read
 //! back over `redeluge.get_recent_actions`. Not a second log and not an audit
@@ -14,11 +14,12 @@
 //! away", which is what somebody asks the moment automatic rules are turned on
 //! and is exactly what a log file is bad at answering.
 //!
-//! In memory on purpose. It is worth nothing after a restart — the state it
-//! explains is the state the daemon is in now — and a file would need rotating,
-//! locking and a format, for something a person reads twice a month.
+//! Kept across restarts in `state/activity.json`, written now and then and on
+//! the way out: "what removed my files last night" is most often asked after
+//! the container was updated this morning. The ring is the rotation.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// How many actions are kept.
@@ -38,6 +39,13 @@ pub mod rule {
     pub const FEED: &str = "feed";
     pub const BLOCKLIST: &str = "blocklist";
     pub const ARCHIVE: &str = "archive";
+    pub const WATCH: &str = "watch";
+    /// The daemon's own rule for downloads that never start.
+    pub const STUCK: &str = "stuck";
+
+    pub const ALL: &[&str] = &[
+        TRACKER, LABEL, IDLE, DISK, SCHEDULE, RATIO, FEED, BLOCKLIST, ARCHIVE, WATCH, STUCK,
+    ];
 }
 
 /// What it did. Also short, and also read by the interface.
@@ -54,6 +62,11 @@ pub mod did {
     pub const CAME_UP: &str = "up";
     pub const BLOCKED: &str = "blocked";
     pub const REPORTED: &str = "reported";
+
+    pub const ALL: &[&str] = &[
+        LABELLED, MOVED, REMOVED, PAUSED, RESUMED, CHANGED, LIMITED, ADDED, WENT_DOWN, CAME_UP,
+        BLOCKED, REPORTED,
+    ];
 }
 
 /// One thing the daemon did on its own.
@@ -107,6 +120,8 @@ impl Action {
 #[derive(Debug, Default)]
 pub struct Log {
     entries: Mutex<VecDeque<Action>>,
+    /// How many have ever been recorded, so a reader can ask for what is new.
+    recorded: AtomicU64,
 }
 
 impl Log {
@@ -123,6 +138,78 @@ impl Log {
             entries.pop_front();
         }
         entries.push_back(action);
+        self.recorded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many have been recorded since this daemon started.
+    pub fn count(&self) -> u64 {
+        self.recorded.load(Ordering::Relaxed)
+    }
+
+    /// What was recorded after the reader's `count`, oldest first. What fell
+    /// off the ring meanwhile is gone.
+    pub fn since(&self, count: u64) -> Vec<Action> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let new = self.count().saturating_sub(count) as usize;
+        let skip = entries.len().saturating_sub(new);
+        entries.iter().skip(skip).cloned().collect()
+    }
+
+    /// The ring as JSON, oldest first.
+    pub fn to_json(&self) -> serde_json::Value {
+        let Ok(entries) = self.entries.lock() else {
+            return serde_json::Value::Null;
+        };
+        serde_json::Value::Array(
+            entries
+                .iter()
+                .map(|action| {
+                    serde_json::json!({
+                        "at": action.at,
+                        "rule": action.rule,
+                        "did": action.did,
+                        "torrent_id": action.torrent_id,
+                        "name": action.name,
+                        "detail": action.detail,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Puts back what [`to_json`](Self::to_json) wrote. Entries naming a rule
+    /// or an action this build does not know are dropped.
+    pub fn restore(&self, value: &serde_json::Value) {
+        let Some(list) = value.as_array() else {
+            return;
+        };
+        let known = |all: &[&'static str], name: Option<&str>| {
+            name.and_then(|name| all.iter().copied().find(|known| *known == name))
+        };
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        for item in list {
+            let (Some(rule), Some(did)) = (
+                known(rule::ALL, item["rule"].as_str()),
+                known(did::ALL, item["did"].as_str()),
+            ) else {
+                continue;
+            };
+            if entries.len() == CAPACITY {
+                entries.pop_front();
+            }
+            entries.push_back(Action {
+                at: item["at"].as_f64().unwrap_or(0.0),
+                rule,
+                did,
+                torrent_id: item["torrent_id"].as_str().unwrap_or_default().to_owned(),
+                name: item["name"].as_str().unwrap_or_default().to_owned(),
+                detail: item["detail"].as_str().unwrap_or_default().to_owned(),
+            });
+        }
     }
 
     /// The most recent actions, newest first.
@@ -143,6 +230,28 @@ impl Log {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn the_history_survives_a_round_trip_and_new_entries_are_found() {
+        let log = Log::default();
+        log.record(Action::new(rule::LABEL, did::REMOVED, 1.0).detail("gone"));
+        let saved = log.to_json();
+
+        let back = Log::default();
+        back.restore(&saved);
+        assert_eq!(back.recent(10), log.recent(10));
+
+        let seen = back.count();
+        back.record(Action::new(rule::WATCH, did::ADDED, 2.0));
+        let new = back.since(seen);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].rule, rule::WATCH);
     }
 }
 

@@ -118,6 +118,11 @@ pub struct SessionState {
     /// through this thread, so a write that happens on it is a write every
     /// client waits for.
     writer: crate::statewriter::StateWriter,
+    /// Work handed back by helper threads, run on the next pass of the loop.
+    ///
+    /// Not a sender on the job channel: one held here would keep the channel
+    /// open for ever, and the thread would never notice it should stop.
+    pub(crate) deferred: std::sync::Arc<std::sync::Mutex<Vec<Job>>>,
 }
 
 impl SessionState {
@@ -142,6 +147,63 @@ impl SessionState {
     /// Where per-torrent files live: state, resume data, and `.torrent` copies.
     pub fn state_dir(&self) -> PathBuf {
         self.config_dir.join("state")
+    }
+
+    /// Writes the rules' clocks: how long each download has been idle and
+    /// where each stopped making progress. Without them, every restart gave
+    /// every torrent a fresh start against the idle and stuck rules.
+    pub fn save_clocks(&self) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "idle_since": self.idle_since,
+            "progress_marks": self.progress_marks,
+        }));
+        match body {
+            Ok(bytes) => {
+                self.writer.write(crate::statewriter::Write {
+                    path: self.state_dir().join("clocks.json"),
+                    bytes,
+                    keep_backup: false,
+                });
+            }
+            Err(err) => tracing::warn!(error = %err, "could not serialise the rule clocks"),
+        }
+        if let Ok(bytes) = serde_json::to_vec(&self.activity.to_json()) {
+            self.writer.write(crate::statewriter::Write {
+                path: self.state_dir().join("activity.json"),
+                bytes,
+                keep_backup: false,
+            });
+        }
+    }
+
+    /// Reads what [`save_clocks`](Self::save_clocks) wrote. A missing or bad
+    /// file is a fresh start, which is what there was before it existed.
+    fn load_clocks(&mut self) {
+        #[derive(serde::Deserialize)]
+        struct Clocks {
+            #[serde(default)]
+            idle_since: BTreeMap<String, f64>,
+            #[serde(default)]
+            progress_marks: BTreeMap<String, crate::features::stuck::Mark>,
+        }
+        if let Some(history) = std::fs::read_to_string(self.state_dir().join("activity.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        {
+            self.activity.restore(&history);
+        }
+        let path = self.state_dir().join("clocks.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        match serde_json::from_str::<Clocks>(&text) {
+            Ok(clocks) => {
+                self.idle_since = clocks.idle_since;
+                self.progress_marks = clocks.progress_marks;
+            }
+            Err(err) => tracing::warn!(path = %path.display(), error = %err,
+                "could not read the rule clocks; starting them again"),
+        }
     }
 
     /// Loads the country database named by the configuration, if there is one.
@@ -505,7 +567,10 @@ impl Manager {
             config_dir,
             dirty: false,
             writer: crate::statewriter::StateWriter::start(),
+            deferred: std::sync::Arc::default(),
         };
+        let mut state = state;
+        state.load_clocks();
 
         let events_for_handle = events.clone();
 
@@ -604,6 +669,7 @@ fn run(
     // quarter of a second to notice what was restored.
     let mut last_sweep = Instant::now() - SWEEP_EVERY;
     let mut last_summary = Instant::now();
+    let mut last_clocks_save = Instant::now();
 
     loop {
         // Jobs first, and waited for rather than polled: this is the whole of
@@ -631,6 +697,16 @@ fn run(
                 stop(&mut state);
                 return;
             }
+        }
+
+        let handed_back = std::mem::take(
+            &mut *state
+                .deferred
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for job in handed_back {
+            job(&mut state);
         }
 
         // Never blocks, so it costs nothing on a pass with no alerts, and the
@@ -684,6 +760,11 @@ fn run(
             enforce_seeding_rules(&mut state, &emit);
         }
 
+        if last_clocks_save.elapsed() > Duration::from_secs(60) {
+            last_clocks_save = Instant::now();
+            state.save_clocks();
+        }
+
         if last_resume_save.elapsed() > Duration::from_secs(10) {
             last_resume_save = Instant::now();
             match state.save_resume_data() {
@@ -709,6 +790,7 @@ fn stop(state: &mut SessionState) {
     tracing::info!("torrent manager stopping");
     let _ = state.save_state();
     let _ = state.save_resume_data();
+    state.save_clocks();
     state.save_peers();
     // Queued, not written, until this returns.
     state.flush_writes();
@@ -853,6 +935,40 @@ fn move_on_completion(state: &mut SessionState, id: &str) {
         return;
     }
 
+    // The destination is measured on a thread of its own: a `statvfs` on a
+    // mount that hangs would stall every call waiting on this one.
+    let from = torrent.options.save_path.clone().unwrap_or_default();
+    let size = state
+        .session
+        .torrent_status(id)
+        .map_or(0, |status| status.total_wanted);
+    let deferred = std::sync::Arc::clone(&state.deferred);
+    let id = id.to_owned();
+    std::thread::spawn(move || {
+        let free = crate::features::free_space_at(Path::new(&destination));
+        let same =
+            crate::features::on_the_same_filesystem(Path::new(&from), Path::new(&destination));
+        let roomy = crate::features::tracker::room_to_move(free, size, same);
+        let job: Job = Box::new(move |state: &mut SessionState| {
+            if roomy {
+                start_completed_move(state, &id, destination);
+            } else {
+                tracing::warn!(torrent = %id, destination, free, size,
+                    "not moving a finished torrent: under a gibibyte would be left at the destination");
+                if let Some(torrent) = state.torrents.get_mut(&id) {
+                    torrent.forced_error =
+                        Some("not enough room at the move destination".to_owned());
+                }
+            }
+        });
+        deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(job);
+    });
+}
+
+fn start_completed_move(state: &mut SessionState, id: &str, destination: String) {
     match state.session.move_storage(id, &destination) {
         Ok(()) => {
             tracing::info!(torrent = %id, destination, "moving a finished torrent");
@@ -869,7 +985,6 @@ fn move_on_completion(state: &mut SessionState, id: &str) {
     }
 }
 
-/// Turns a libtorrent alert into daemon state and daemon events.
 /// libtorrent's text for an alert, without the torrent name it starts with.
 ///
 /// Logs carry the hash, never the name. When the name cannot be found the
@@ -895,6 +1010,7 @@ fn tracker_host(url: &str) -> &str {
     host.rsplit_once('@').map_or(host, |(_, host)| host)
 }
 
+/// Turns a libtorrent alert into daemon state and daemon events.
 fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F) {
     let id = alert.info_hash.clone().unwrap_or_default();
 

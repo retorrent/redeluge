@@ -55,6 +55,7 @@ pub fn spawn(core: Arc<Core>) {
     tokio::spawn(keep_archives(Arc::clone(&core)));
     tokio::spawn(keep_the_peer_ledger(Arc::clone(&core)));
     tokio::spawn(announce_torrents(Arc::clone(&core)));
+    tokio::spawn(announce_rule_actions(Arc::clone(&core)));
     tokio::spawn(watch_tracker_health(Arc::clone(&core)));
     tokio::spawn(watch_for_a_test_message(Arc::clone(&core)));
     tokio::spawn(maintain_country_database(Arc::clone(&core)));
@@ -318,11 +319,12 @@ async fn rotate_idle_downloads(core: Arc<Core>) {
 
         let settings =
             idlepause::Settings::from_config(setting(&core, "idle_pause").await.as_ref()).sane();
+        let labels = label::Settings::from_config(setting(&core, "label").await.as_ref());
         let now = now();
 
         let outcome = core
             .manager
-            .with(move |state| sweep_idle(state, &settings, now))
+            .with(move |state| sweep_idle(state, &settings, &labels, now))
             .await;
 
         match outcome {
@@ -358,6 +360,7 @@ async fn rotate_idle_downloads(core: Arc<Core>) {
 fn sweep_idle(
     state: &mut crate::manager::SessionState,
     settings: &idlepause::Settings,
+    labels: &label::Settings,
     now: f64,
 ) -> (Acted, Acted) {
     use redeluge_libtorrent::{flags, FlagChange};
@@ -446,6 +449,10 @@ fn sweep_idle(
                 // auto-management is being run by hand, and a rule that
                 // paused it would be overruling a decision somebody made.
                 if !torrent.options.auto_managed {
+                    continue;
+                }
+                // Nor one whose label is exempt: it still counts as running.
+                if labels.exempt_from_idle(&torrent.options.label) {
                     continue;
                 }
                 let idle = i64::from(status.download_payload_rate) < settings.inactive_rate;
@@ -552,6 +559,7 @@ async fn guard_disk_space(core: Arc<Core>) {
 
         let settings =
             diskspace::Settings::from_config(setting(&core, "disk_space").await.as_ref()).sane();
+        let labels = label::Settings::from_config(setting(&core, "label").await.as_ref());
 
         let (paths, statuses) = match core.manager.with(save_paths_in_use).await {
             Ok(found) => found,
@@ -585,7 +593,7 @@ async fn guard_disk_space(core: Arc<Core>) {
 
         match core
             .manager
-            .with(move |state| sweep_space(state, &settings, &free, &statuses))
+            .with(move |state| sweep_space(state, &settings, &labels, &free, &statuses))
             .await
         {
             Ok((released, paused)) => {
@@ -644,6 +652,7 @@ fn save_paths_in_use(
 fn sweep_space(
     state: &mut crate::manager::SessionState,
     settings: &diskspace::Settings,
+    labels: &label::Settings,
     free: &std::collections::BTreeMap<String, i64>,
     statuses: &[redeluge_libtorrent::TorrentStatus],
 ) -> (Acted, Acted) {
@@ -687,6 +696,9 @@ fn sweep_space(
         // A seed writes nothing, so it cannot be the reason the disk fills,
         // and pausing it would take it off the swarm for nothing.
         if status.is_seeding || status.is_finished {
+            continue;
+        }
+        if labels.exempt_from_space(&torrent.options.label) {
             continue;
         }
         // Queued and checking count as well as downloading: a queued torrent
@@ -981,14 +993,14 @@ async fn apply_tracker_rules(core: Arc<Core>) {
 
         let settings =
             tracker::Settings::from_config(setting(&core, "tracker").await.as_ref()).sane();
+        // A label can forbid the removals below, and the label wins: see
+        // `label::Options::never_remove`. It can also have rules of its own.
+        let labels = label::Settings::from_config(setting(&core, "label").await.as_ref());
         // Nothing configured is the normal case, and what is behind this check
         // is a status sweep of the whole library.
-        if !settings.any_rule() {
+        if !settings.any_rule() && !labels.any_sweep_rule() {
             continue;
         }
-        // A label can forbid the removals below, and the label wins: see
-        // `label::Options::never_remove`.
-        let labels = label::Settings::from_config(setting(&core, "label").await.as_ref());
         // Where the archive keeps torrents: a move rule leaves those alone.
         let archive_targets =
             archive::Settings::from_config(setting(&core, "archive").await.as_ref()).usable();
@@ -1089,24 +1101,65 @@ async fn apply_tracker_rules(core: Arc<Core>) {
         for removal in work.removals {
             remove_for_tracker(&core, &removal, now).await;
         }
+
+        for (id, name, label) in work.pauses {
+            // As a pause by hand: off the queue too, or it would start again.
+            let wanted = id.clone();
+            let paused = core
+                .manager
+                .with(move |state| {
+                    use redeluge_libtorrent::{flags, FlagChange};
+                    let change = FlagChange::new()
+                        .set_to(flags::PAUSED, true)
+                        .set_to(flags::AUTO_MANAGED, false);
+                    let outcome = state.session.set_flags(&wanted, change);
+                    if outcome.is_ok() {
+                        if let Some(torrent) = state.torrents.get_mut(&wanted) {
+                            torrent.options.paused = true;
+                            torrent.options.auto_managed = false;
+                        }
+                        state.mark_dirty();
+                    }
+                    outcome
+                })
+                .await;
+            if !matches!(paused, Ok(Ok(()))) {
+                tracing::warn!(torrent = %id, "could not pause a torrent at its label's seed time");
+                continue;
+            }
+            tracing::info!(torrent = %id, %label, "paused: its label's seed time is up");
+            record(
+                &core,
+                Action::new(rule::LABEL, did::PAUSED, now)
+                    .torrent(&id, &name)
+                    .detail(format!("the label {label} seeds this long and no longer")),
+            );
+        }
     }
 }
 
 /// Holds what is banned or announces to a blocked tracker, and tells the *arr
 /// instances that are due to hear about it. See `banned.rs`.
 async fn enforce_blocklist(core: &Core) {
-    let blocked = tracker::Settings::from_config(setting(core, "tracker").await.as_ref()).blocked();
+    let trackers = tracker::Settings::from_config(setting(core, "tracker").await.as_ref());
+    let blocked = trackers.blocked();
+    let names: Vec<String> = trackers
+        .ban_names
+        .iter()
+        .map(|pattern| pattern.trim().to_owned())
+        .filter(|pattern| !pattern.is_empty())
+        .collect();
     let at = now();
     let found = core
         .manager
         .with(move |state| {
             // Nothing banned and nothing blocked is the normal case, and what
             // is behind it is a status sweep of the whole library.
-            if blocked.is_empty() && state.banned.torrents.is_empty() {
+            if blocked.is_empty() && names.is_empty() && state.banned.torrents.is_empty() {
                 return crate::banned::Found::default();
             }
             let arr = state.arr.clone();
-            crate::banned::enforce(state, &blocked, &|label| arr.sends(label), at)
+            crate::banned::enforce(state, &blocked, &names, &|label| arr.sends(label), at)
         })
         .await
         .unwrap_or_default();
@@ -1207,6 +1260,8 @@ struct TrackerWork {
     labels: Vec<TrackerLabel>,
     moves: Vec<RuleMove>,
     removals: Vec<TrackerRemoval>,
+    /// Torrents a label's seed time is up for: id, name, label.
+    pauses: Vec<(String, String, String)>,
     /// Whether any torrent's files are being moved right now.
     moving_now: bool,
 }
@@ -1264,9 +1319,12 @@ struct RuleMove {
 struct TrackerRemoval {
     id: String,
     name: String,
+    /// Who asked: a tracker's host, or "the label …".
     host: String,
     with_data: bool,
     why: Why,
+    /// Which rule, for the history.
+    rule: &'static str,
 }
 
 /// Which of the two removal rules asked.
@@ -1274,6 +1332,58 @@ enum Why {
     Finished,
     TrackerDown,
     Inactive,
+    SeedTime,
+}
+
+/// Which of a rule's three removals is due for this torrent, if any, and
+/// whether it takes the files.
+///
+/// `finished_strictly` is [`tracker::finished_at`]'s strict answer, and
+/// `down_since` when its tracker went down, if it has. The caller has already
+/// ruled out a torrent that is moving.
+fn removal_due(
+    options: &tracker::Options,
+    status: &redeluge_libtorrent::TorrentStatus,
+    finished_strictly: f64,
+    down_since: Option<f64>,
+    now: f64,
+) -> Option<(bool, Why)> {
+    if options.removes()
+        && status.is_finished
+        && tracker::due(finished_strictly, now, options.remove_after_hours)
+    {
+        return Some((options.remove_data, Why::Finished));
+    }
+    // A download whose tracker has been gone too long. Disjoint from the rule
+    // above, which only takes finished torrents. From when it went down or
+    // when this torrent arrived, whichever is later: a torrent added to a
+    // dead tracker gets the whole wait, not what is left of somebody else's.
+    if options.remove_when_down
+        && !status.is_finished
+        && down_since.is_some_and(|since| {
+            tracker::due(
+                since.max(status.added_time as f64),
+                now,
+                options.remove_down_hours,
+            )
+        })
+    {
+        return Some((options.remove_down_data, Why::TrackerDown));
+    }
+    // Nothing sent or received for too long, finished or not.
+    if !status.is_paused
+        && tracker::inactive_due(
+            options,
+            status.time_since_download,
+            status.time_since_upload,
+            status.added_time,
+            status.distributed_copies,
+            now,
+        )
+    {
+        return Some((options.inactive_remove_data, Why::Inactive));
+    }
+    None
 }
 
 /// One pass over the library: what each tracker's rules have to say about it.
@@ -1313,10 +1423,32 @@ fn decide_tracker_work(
         let announced = crate::torrent::current_tracker(&status.current_tracker, &trackers);
         let host = crate::torrent::tracker_host(&announced);
 
-        let Some(options) = settings.options(&host) else {
-            continue;
-        };
         let id = status.info_hash.clone();
+
+        // A label that claims this tracker's new torrents, Deluge's auto_add.
+        // Before the tracker's own rule, which only labels what is unlabelled
+        // too and so would race it.
+        if torrent.options.label.is_empty() {
+            if let Some(wanted) = labels.auto_label_for(&host) {
+                work.labels.push(TrackerLabel {
+                    id: id.clone(),
+                    name: status.name.clone(),
+                    host: host.clone(),
+                    label: wanted.to_owned(),
+                });
+                continue;
+            }
+        }
+        let label_options = labels.options(&torrent.options.label);
+        let label_removal = label_options.and_then(label::Options::removal_rule);
+        let seed_limit = label_options.and_then(label::Options::seed_limit);
+        let options = settings.options(&host);
+        if options.is_none() && label_removal.is_none() && seed_limit.is_none() {
+            continue;
+        }
+        // The sections below that only a tracker rule has.
+        let tracker_rule = options;
+        let options = options.cloned().unwrap_or_default();
 
         // When the rules that can be undone consider this finished, and when
         // the one that cannot does. They differ, and `finished_at` says why.
@@ -1410,83 +1542,67 @@ fn decide_tracker_work(
         // torrent out from under libtorrent's own file copy is the one way to
         // end up with half of it in each place.
         //
-        // And not when the torrent's label says so. The rule is the tracker's
-        // terms for a whole domain; the label is somebody naming exceptions by
-        // hand, which is the more specific statement of the two.
-        if options.removes()
-            && status.is_finished
-            && !moving
-            && tracker::due(finished_strictly, now, options.remove_after_hours)
-        {
-            if labels.never_removes(&torrent.options.label) {
-                tracing::debug!(torrent = %id, label = %torrent.options.label,
-                    "a tracker rule is due to remove this, and its label says not to");
-            } else {
-                work.removals.push(TrackerRemoval {
-                    id,
-                    name: status.name.clone(),
-                    host,
-                    with_data: options.remove_data,
-                    why: Why::Finished,
-                });
-            }
+        // The tracker's rule is asked first, then the label's. And not when
+        // the torrent's label says never: the label is somebody naming
+        // exceptions by hand, the more specific statement of the two. Nor a
+        // finished torrent that has not yet seeded its label's minimum.
+        if moving {
+            continue;
         }
-        // A download whose tracker has been gone too long, with its files:
-        // partial files of a torrent nobody can finish are only taking room.
-        // Disjoint from the rule above, which only takes finished torrents.
-        else if options.remove_when_down
-            && !status.is_finished
-            && !moving
-            && state
-                .tracker_changes
-                .down_since(&host)
-                // From when it went down or when this torrent arrived,
-                // whichever is later: a torrent added to a dead tracker gets
-                // the whole wait, not what is left of somebody else's.
-                .is_some_and(|since| {
-                    tracker::due(
-                        since.max(status.added_time as f64),
-                        now,
-                        options.remove_down_hours,
+        let down_since = state.tracker_changes.down_since(&host);
+        let label_name = torrent.options.label.clone();
+        let decided = tracker_rule
+            .and_then(|rule| removal_due(rule, &status, finished_strictly, down_since, now))
+            .map(|(with_data, why)| (with_data, why, rule::TRACKER, host.clone()))
+            .or_else(|| {
+                label_removal
+                    .as_ref()
+                    .and_then(|rule| removal_due(rule, &status, finished_strictly, down_since, now))
+                    .map(|(with_data, why)| {
+                        (
+                            with_data,
+                            why,
+                            rule::LABEL,
+                            format!("the label {label_name}"),
+                        )
+                    })
+            })
+            .or_else(|| {
+                let (limit, remove) = seed_limit?;
+                let due = status.is_finished && status.seeding_time >= limit;
+                let with_data = remove?;
+                due.then(|| {
+                    (
+                        with_data,
+                        Why::SeedTime,
+                        rule::LABEL,
+                        format!("the label {label_name}"),
                     )
                 })
-        {
-            if labels.never_removes(&torrent.options.label) {
-                tracing::debug!(torrent = %id, label = %torrent.options.label,
-                    "its tracker is down long enough to remove this, and its label says not to");
+            });
+
+        if let Some((with_data, why, by_rule, by)) = decided {
+            if labels.never_removes(&label_name) {
+                tracing::debug!(torrent = %id, label = %label_name,
+                    "a rule is due to remove this, and its label says not to");
+            } else if status.is_finished && status.seeding_time < labels.min_seed_secs(&label_name)
+            {
+                tracing::debug!(torrent = %id, label = %label_name,
+                    "a rule is due to remove this, and it has not seeded its label's minimum");
             } else {
                 work.removals.push(TrackerRemoval {
                     id,
                     name: status.name.clone(),
-                    host,
-                    with_data: true,
-                    why: Why::TrackerDown,
+                    host: by,
+                    with_data,
+                    why,
+                    rule: by_rule,
                 });
             }
-        }
-        // Nothing sent or received for too long, finished or not.
-        else if !moving
-            && !status.is_paused
-            && tracker::inactive_due(
-                options,
-                status.time_since_download,
-                status.time_since_upload,
-                status.added_time,
-                status.distributed_copies,
-                now,
-            )
-        {
-            if labels.never_removes(&torrent.options.label) {
-                tracing::debug!(torrent = %id, label = %torrent.options.label,
-                    "a tracker rule is due to remove this for inactivity, and its label says not to");
-            } else {
-                work.removals.push(TrackerRemoval {
-                    id,
-                    name: status.name.clone(),
-                    host,
-                    with_data: options.inactive_remove_data,
-                    why: Why::Inactive,
-                });
+        } else if let Some((limit, None)) = seed_limit {
+            // Paused rather than removed: once, as it crosses the line.
+            if status.is_finished && !status.is_paused && status.seeding_time >= limit {
+                work.pauses.push((id, status.name.clone(), label_name));
             }
         }
     }
@@ -1613,12 +1729,17 @@ async fn start_move(core: &Core, candidate: &RuleMove, reserved: i64, at: f64) -
 /// Removes a torrent a tracker's rule is done with.
 async fn remove_for_tracker(core: &Core, removal: &TrackerRemoval, at: f64) {
     let with_data = removal.with_data;
+    let files = if with_data {
+        "with their files"
+    } else {
+        "keeping their files"
+    };
     remove_for_rule(
         core,
         &removal.id,
         &removal.name,
         with_data,
-        rule::TRACKER,
+        removal.rule,
         match removal.why {
             Why::Finished => format!(
                 "{} says its finished torrents go, {}",
@@ -1630,9 +1751,10 @@ async fn remove_for_tracker(core: &Core, removal: &TrackerRemoval, at: f64) {
                 }
             ),
             Why::TrackerDown => format!(
-                "{} has been down too long to finish this, removed with its files",
+                "the tracker has been down too long to finish this ({}), {files}",
                 removal.host
             ),
+            Why::SeedTime => format!("{} seeds this long and no longer, {files}", removal.host),
             Why::Inactive => format!(
                 "{} says inactive torrents go, {}",
                 removal.host,
@@ -1689,10 +1811,17 @@ async fn remove_for_rule(
         core.manager
             .with(move |state| {
                 let outcome = state.session.remove_torrent(&id, with_data);
-                state.torrents.remove(&id);
-                state.forget(&id);
-                state.mark_dirty();
-                let _ = state.save_state();
+                // Only forgotten once libtorrent has let go of it: a torrent
+                // still in the session but gone from the daemon's state is
+                // one nobody can see or remove any more.
+                if outcome.is_ok() {
+                    state.torrents.remove(&id);
+                    state.forget(&id);
+                    state.mark_dirty();
+                    if let Err(err) = state.save_state() {
+                        tracing::warn!(error = %err, "could not write the torrent state");
+                    }
+                }
                 outcome
             })
             .await
@@ -1793,15 +1922,40 @@ async fn follow_feeds(core: Arc<Core>) {
                 if seen.knows(&feed.name, &item.id) {
                     continue;
                 }
-                seen.remember(&feed.name, &item.id);
-                changed = true;
-                if first_look {
-                    continue;
-                }
-                let Some(rule) = settings.rule_for(&feed.name, &item.title) else {
-                    continue;
+                // Remembered only once it is settled: a .torrent that could
+                // not be downloaded is tried again on the next pass rather
+                // than never.
+                let settled = match settings.rule_for(&feed.name, &item.title) {
+                    Some(rule) if !first_look => {
+                        let episode = rule
+                            .one_per_episode
+                            .then(|| rss::episode_of(&item.title))
+                            .flatten();
+                        if !rule.fits(item.size) {
+                            tracing::debug!(feed = %feed.name, rule = %rule.name,
+                                size = item.size, "a feed item is outside the rule's size bounds");
+                            true
+                        } else if episode
+                            .as_deref()
+                            .is_some_and(|episode| seen.has_episode(&rule.name, episode))
+                        {
+                            tracing::debug!(feed = %feed.name, rule = %rule.name,
+                                "a feed offered an episode the rule already took");
+                            true
+                        } else {
+                            let settled = add_from_feed(&core, feed, rule, &item).await;
+                            if let (true, Some(episode)) = (settled, episode) {
+                                seen.take_episode(&rule.name, &episode);
+                            }
+                            settled
+                        }
+                    }
+                    _ => true,
                 };
-                add_from_feed(&core, feed, rule, &item).await;
+                if settled {
+                    seen.remember(&feed.name, &item.id);
+                    changed = true;
+                }
             }
         }
 
@@ -1836,7 +1990,9 @@ async fn read_feed(url: &str) -> Option<String> {
 }
 
 /// Adds one item the way its rule asked for.
-async fn add_from_feed(core: &Core, feed: &rss::Feed, rule: &rss::Rule, item: &rss::Item) {
+/// Adds what a feed rule matched. False when it is worth trying again: the
+/// .torrent could not be downloaded.
+async fn add_from_feed(core: &Core, feed: &rss::Feed, rule: &rss::Rule, item: &rss::Item) -> bool {
     let mut options = core.torrent_defaults().await;
     options.paused = rule.paused;
     if !rule.save_path.trim().is_empty() {
@@ -1852,8 +2008,8 @@ async fn add_from_feed(core: &Core, feed: &rss::Feed, rule: &rss::Rule, item: &r
             Ok(dump) => redeluge_libtorrent::AddTorrent::from_file(dump, save_path),
             Err(err) => {
                 tracing::warn!(feed = %feed.name, rule = %rule.name, error = %err.message,
-                    "could not download what a feed rule wanted");
-                return;
+                    "could not download what a feed rule wanted; trying again next pass");
+                return false;
             }
         }
     };
@@ -1896,6 +2052,7 @@ async fn add_from_feed(core: &Core, feed: &rss::Feed, rule: &rss::Rule, item: &r
             }
         }
     }
+    true
 }
 
 // ------------------------------------------------------------------ archive
@@ -2475,8 +2632,9 @@ fn sweep_archives(
             moving: status.moving_storage || torrent.moving_to.is_some(),
             queue_busy: copies_full(work.moves.len()),
             moving_name: moving_name.as_deref(),
-            target_full: limits
-                .per_target
+            target_full: (target.max_uploads > 0)
+                .then(|| target.max_uploads.min(64) as usize)
+                .or(limits.per_target)
                 .filter(|limit| on_their_way[index_of(target).unwrap_or(0)] >= *limit),
         });
         let waiting = match verdict {
@@ -2706,18 +2864,20 @@ async fn remove_stuck_downloads(core: Arc<Core>) {
         tokio::time::sleep(Duration::from_secs(60)).await;
 
         let labels = label::Settings::from_config(setting(&core, "label").await.as_ref());
+        let trackers =
+            tracker::Settings::from_config(setting(&core, "tracker").await.as_ref()).sane();
         let global = stuck::Settings::from_config(setting(&core, "stuck").await.as_ref()).rule();
         // Nothing configured is the normal case, and what is behind this check
         // is a status sweep of the whole library. The clocks are kept by that
         // same sweep, so when nothing is watching there is nothing to keep.
-        if global.is_none() && !labels.any_stuck_rule() {
+        if global.is_none() && !labels.any_stuck_rule() && !trackers.any_stuck_rule() {
             continue;
         }
 
         let now = now();
         let removals = match core
             .manager
-            .with(move |state| decide_stuck_removals(state, &labels, global))
+            .with(move |state| decide_stuck_removals(state, &labels, &trackers, global))
             .await
         {
             Ok(removals) => removals,
@@ -2742,7 +2902,7 @@ async fn remove_stuck_downloads(core: Arc<Core>) {
                         &removal.id,
                         &removal.name,
                         removal.with_data,
-                        rule::LABEL,
+                        removal.rule,
                         format!(
                             "{who} takes downloads that have done nothing {how_long}, {}",
                             if removal.with_data {
@@ -2770,6 +2930,8 @@ struct StuckRemoval {
     /// The label whose rule took it, or empty for the daemon's own rule. The
     /// history line says which, because "why did that go" has two answers now.
     scope: String,
+    /// Which rule, for the history: a label's, a tracker's or the daemon's.
+    rule: &'static str,
     hours: f64,
     action: stuck::Action,
     /// The label to file it under when pausing. Empty to leave it alone.
@@ -2806,6 +2968,7 @@ struct StuckRemoval {
 fn decide_stuck_removals(
     state: &mut crate::manager::SessionState,
     labels: &label::Settings,
+    trackers: &tracker::Settings,
     global: Option<stuck::Rule>,
 ) -> Vec<StuckRemoval> {
     use redeluge_libtorrent::TorrentState as LtState;
@@ -2834,15 +2997,29 @@ fn decide_stuck_removals(
             state.progress_marks.get(&status.info_hash),
         );
 
-        let own = labels
-            .options(&label)
-            .and_then(|options| options.stuck_rule());
-        let scope = if own.is_some() {
-            label.clone()
+        // The most specific rule: the label's, the tracker's, the daemon's.
+        let host = if trackers.any_stuck_rule() {
+            let list = state.tracker_list(&status, false);
+            crate::torrent::tracker_host(&crate::torrent::current_tracker(
+                &status.current_tracker,
+                &list,
+            ))
         } else {
             String::new()
         };
-        let mut rule = own.or_else(|| global.clone());
+        let (mut rule, scope, by_rule) = match labels
+            .options(&label)
+            .and_then(|options| options.stuck_rule())
+        {
+            Some(own) => (Some(own), label.clone(), rule::LABEL),
+            None => match trackers
+                .options(&host)
+                .and_then(tracker::Options::stuck_rule)
+            {
+                Some(own) => (Some(own), host.clone(), rule::TRACKER),
+                None => (global.clone(), String::new(), rule::STUCK),
+            },
+        };
 
         // The label's protection outranks this rule as well — including the
         // daemon-wide one, which knows nothing about labels. Pausing rather
@@ -2887,6 +3064,7 @@ fn decide_stuck_removals(
                         id: status.info_hash.clone(),
                         name,
                         scope,
+                        rule: by_rule,
                         hours: rule.seconds() / 3600.0,
                         action: rule.action,
                         label_as: rule.label.clone(),
@@ -2963,7 +3141,7 @@ async fn pause_stuck(core: &Core, stopped: &StuckRemoval, who: &str, how_long: &
     tracing::info!(torrent = %stopped.id, rule = %who, "paused: it was getting nowhere");
     record(
         core,
-        Action::new(rule::LABEL, did::PAUSED, at)
+        Action::new(stopped.rule, did::PAUSED, at)
             .torrent(&stopped.id, &stopped.name)
             .detail(format!(
                 "{who} stops downloads that have done nothing {how_long}{filed}"
@@ -3075,7 +3253,7 @@ fn trim_number(value: f64) -> String {
 /// path that is not there answers nothing at all. What is being asked is which
 /// filesystem the files will land on, and the nearest directory that does
 /// exist is on it.
-fn free_space_at(path: &Path) -> i64 {
+pub(crate) fn free_space_at(path: &Path) -> i64 {
     match nearest_existing(path) {
         Some(existing) => crate::core::free_space(&existing.to_string_lossy()),
         None => -1,
@@ -3089,7 +3267,7 @@ fn free_space_at(path: &Path) -> i64 {
 /// of a spare copy's worth of room would be nonsense. The opposite case is the
 /// one the rule exists for, and it looks identical from the path alone: that
 /// subdirectory is a mount point for another disk.
-fn on_the_same_filesystem(source: &Path, destination: &Path) -> bool {
+pub(crate) fn on_the_same_filesystem(source: &Path, destination: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -3132,6 +3310,62 @@ fn nearest_existing(path: &Path) -> Option<&Path> {
 ///
 /// Driven by the same event stream every client subscribes to, so there is one
 /// idea of what "finished" means rather than a second one written for this.
+/// Sends what the rules did on their own, read from the activity history
+/// every few seconds: every rule already writes there, so none of them has to
+/// know about notifications.
+async fn announce_rule_actions(core: Arc<Core>) {
+    let mut seen = core.manager.activity().count();
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let now_count = core.manager.activity().count();
+        if now_count == seen {
+            continue;
+        }
+        let actions = core.manager.activity().since(seen);
+        seen = now_count;
+
+        let settings =
+            webhook::Settings::from_config(setting(&core, "webhook").await.as_ref()).sane();
+        if !settings.enabled
+            || !settings.wants(webhook::Trigger::Rule)
+            || settings.usable().next().is_none()
+        {
+            continue;
+        }
+        for action in actions {
+            // The label and tracker, for a destination that filters on them,
+            // while the torrent is still there to ask.
+            let id = action.torrent_id.clone();
+            let (label, tracker) = core
+                .manager
+                .with(move |state| {
+                    let label = state
+                        .torrents
+                        .get(&id)
+                        .map(|torrent| torrent.options.label.clone())
+                        .unwrap_or_default();
+                    let tracker = state
+                        .session
+                        .torrent_status(&id)
+                        .map(|status| crate::torrent::tracker_host(&status.current_tracker))
+                        .unwrap_or_default();
+                    (label, tracker)
+                })
+                .await
+                .unwrap_or_default();
+            let notice = webhook::Notice {
+                torrent_id: action.torrent_id.clone(),
+                name: action.name.clone(),
+                label,
+                tracker,
+                message: format!("{} {}: {}", action.rule, action.did, action.detail),
+                ..webhook::Notice::default()
+            };
+            tokio::spawn(deliver(settings.clone(), webhook::Trigger::Rule, notice));
+        }
+    }
+}
+
 async fn announce_torrents(core: Arc<Core>) {
     use tokio::sync::broadcast::error::RecvError;
 
@@ -3400,6 +3634,9 @@ async fn deliver(
     let mut first_failure = None;
 
     for endpoint in settings.usable() {
+        if !endpoint.accepts(trigger, &notice) {
+            continue;
+        }
         total += 1;
         let Some(delivery) = webhook::delivery(endpoint, trigger, &notice) else {
             continue;
@@ -3416,7 +3653,15 @@ async fn deliver(
                 );
             }
             Err(err) => {
-                tracing::warn!(kind = %endpoint.kind, url = %endpoint.url, error = %err,
+                // The host only: a Discord URL carries its token in the path.
+                let host = endpoint
+                    .url
+                    .split_once("://")
+                    .map_or("", |(_, rest)| rest)
+                    .split(['/', '?'])
+                    .next()
+                    .unwrap_or_default();
+                tracing::warn!(kind = %endpoint.kind, host, error = %err,
                     "could not send a notification");
                 first_failure.get_or_insert(format!("{}: {err}", endpoint.kind));
             }
@@ -3532,7 +3777,12 @@ async fn watch_directories(core: Arc<Core>) {
         }
 
         for directory in settings.active() {
-            let found = match autoadd::scan(Path::new(&directory.path)) {
+            let scan = if directory.recursive {
+                autoadd::scan_deep
+            } else {
+                autoadd::scan
+            };
+            let found = match scan(Path::new(&directory.path)) {
                 Ok(found) => found,
                 Err(err) => {
                     tracing::warn!(path = %directory.path, error = %err,
@@ -3554,7 +3804,7 @@ async fn watch_directories(core: Arc<Core>) {
                         // The torrent is added either way. Saying so matters
                         // because the file will be picked up again on the next
                         // scan and refused as a duplicate.
-                        tracing::warn!(path = %path.display(), error = %err,
+                        tracing::warn!(dir = %directory.path, error = %err,
                             "could not dispose of a file after adding it");
                     }
                 }
@@ -3569,7 +3819,7 @@ async fn add_torrent_file(core: &Core, directory: &autoadd::WatchDir, path: &Pat
     let dump = match std::fs::read(path) {
         Ok(dump) => dump,
         Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err,
+            tracing::warn!(dir = %directory.path, error = %err,
                 "could not read a torrent file");
             return false;
         }
@@ -3586,19 +3836,26 @@ async fn add_torrent_file(core: &Core, directory: &autoadd::WatchDir, path: &Pat
         .add(AddTorrent::from_file(dump, save_path), options)
         .await
     {
-        Ok(_) => {
-            tracing::info!(path = %path.display(), "added from a watched directory");
+        Ok(id) => {
+            let id = id.as_str().unwrap_or_default();
+            tracing::info!(torrent = %id, dir = %directory.path, "added from a watched directory");
+            record(
+                core,
+                Action::new(rule::WATCH, did::ADDED, now())
+                    .torrent(id, "")
+                    .detail(format!("from {}", directory.path)),
+            );
             true
         }
         // Refused for good, so dealt with: disposed of like an added file
         // rather than left to be refused again on every scan.
         Err(err) if crate::core::is_banned_refusal(&err) => {
-            tracing::info!(path = %path.display(), reason = %err.message,
+            tracing::info!(dir = %directory.path, reason = %err.message,
                 "a watched directory had a banned torrent; not added");
             true
         }
         Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err.message,
+            tracing::warn!(dir = %directory.path, error = %err.message,
                 "could not add a torrent from a watched directory");
             false
         }
@@ -3607,14 +3864,14 @@ async fn add_torrent_file(core: &Core, directory: &autoadd::WatchDir, path: &Pat
 
 /// Adds every magnet link in a `.magnet` file.
 ///
-/// The file is disposed of if any link was added. One bad link among several
-/// would otherwise leave the file in place and re-add the good ones on every
-/// scan.
+/// True when every link is dealt with, and the file can be disposed of. When
+/// some failed, the file is rewritten with only those, so they are tried again
+/// on the next scan and the ones that worked are not re-added.
 async fn add_magnet_file(core: &Core, directory: &autoadd::WatchDir, path: &Path) -> bool {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err,
+            tracing::warn!(dir = %directory.path, error = %err,
                 "could not read a magnet file");
             return false;
         }
@@ -3622,11 +3879,11 @@ async fn add_magnet_file(core: &Core, directory: &autoadd::WatchDir, path: &Path
 
     let links = autoadd::magnet_links(&text);
     if links.is_empty() {
-        tracing::warn!(path = %path.display(), "no magnet links in the file, leaving it alone");
+        tracing::warn!(dir = %directory.path, "no magnet links in a file, leaving it alone");
         return false;
     }
 
-    let mut added = 0;
+    let mut failed = Vec::new();
     for link in &links {
         let mut options = directory.options(core.torrent_defaults().await);
         options.magnet = Some(link.clone());
@@ -3636,23 +3893,43 @@ async fn add_magnet_file(core: &Core, directory: &autoadd::WatchDir, path: &Path
             .add(AddTorrent::from_magnet(link.clone(), save_path), options)
             .await
         {
-            Ok(_) => added += 1,
-            // Refused for good counts as dealt with, as for a torrent file.
+            Ok(id) => {
+                let id = id.as_str().unwrap_or_default();
+                tracing::info!(torrent = %id, dir = %directory.path,
+                    "added a magnet from a watched directory");
+                record(
+                    core,
+                    Action::new(rule::WATCH, did::ADDED, now())
+                        .torrent(id, "")
+                        .detail(format!("magnet from {}", directory.path)),
+                );
+            }
+            // Refused for good, or already here: dealt with either way.
             Err(err) if crate::core::is_banned_refusal(&err) => {
-                added += 1;
-                tracing::info!(path = %path.display(), reason = %err.message,
+                tracing::info!(dir = %directory.path, reason = %err.message,
                     "a watched directory had a banned magnet; not added");
             }
-            Err(err) => tracing::warn!(path = %path.display(), error = %err.message,
-                "could not add a magnet from a watched directory"),
+            Err(err) if err.message.contains("already") => {}
+            Err(err) => {
+                tracing::warn!(dir = %directory.path, error = %err.message,
+                    "could not add a magnet from a watched directory; trying it again next scan");
+                failed.push(link.as_str());
+            }
         }
     }
 
-    if added > 0 {
-        tracing::info!(path = %path.display(), added, of = links.len(),
-            "added magnets from a watched directory");
+    if failed.is_empty() {
+        return true;
     }
-    added > 0
+    if failed.len() < links.len() {
+        let mut rest = failed.join("\n");
+        rest.push('\n');
+        if let Err(err) = std::fs::write(path, rest) {
+            tracing::warn!(dir = %directory.path, error = %err,
+                "could not rewrite a magnet file with the links still to add");
+        }
+    }
+    false
 }
 
 // --------------------------------------------------------------- scheduler
@@ -3683,7 +3960,7 @@ async fn follow_schedule(core: Arc<Core>) {
                         scheduler::State::Stopped => "the schedule stopped transfers",
                     }),
             );
-            apply_schedule(&core, &settings, state).await;
+            apply_schedule(&core, state).await;
             current = Some(state);
         }
 
@@ -3696,32 +3973,31 @@ async fn follow_schedule(core: Arc<Core>) {
     }
 }
 
-async fn apply_schedule(core: &Core, settings: &scheduler::Settings, state: scheduler::State) {
+async fn apply_schedule(core: &Core, state: scheduler::State) {
     match state {
         scheduler::State::Full => {
             core.apply_config().await;
             set_paused(core, false).await;
         }
+        // `apply_config` lays the reduced limits over the configured ones
+        // whenever the hour is a slow one.
         scheduler::State::Slow => {
             core.apply_config().await;
-            let overrides = vec![
-                Setting::int("active_limit", settings.low_active),
-                Setting::int("active_downloads", settings.low_active_down),
-                Setting::int("active_seeds", settings.low_active_up),
-                Setting::int("download_rate_limit", kib_to_bytes(settings.low_down)),
-                Setting::int("upload_rate_limit", kib_to_bytes(settings.low_up)),
-            ];
-            let outcome = core
-                .manager
-                .with(move |state| state.session.apply_settings(&overrides))
-                .await;
-            if let Ok(Err(err)) = outcome {
-                tracing::error!(error = %err, "could not apply the reduced limits");
-            }
             set_paused(core, false).await;
         }
         scheduler::State::Stopped => set_paused(core, true).await,
     }
+}
+
+/// The schedule's reduced limits, as libtorrent settings.
+pub(crate) fn slow_limits(settings: &scheduler::Settings) -> Vec<Setting> {
+    vec![
+        Setting::int("active_limit", settings.low_active),
+        Setting::int("active_downloads", settings.low_active_down),
+        Setting::int("active_seeds", settings.low_active_up),
+        Setting::int("download_rate_limit", kib_to_bytes(settings.low_down)),
+        Setting::int("upload_rate_limit", kib_to_bytes(settings.low_up)),
+    ]
 }
 
 async fn set_paused(core: &Core, paused: bool) {
@@ -3741,7 +4017,7 @@ fn kib_to_bytes(rate: f64) -> i64 {
 }
 
 /// The local weekday, Monday as 0, and the hour.
-fn local_weekday_and_hour() -> (usize, usize) {
+pub(crate) fn local_weekday_and_hour() -> (usize, usize) {
     let now = jiff::Zoned::now();
     (
         now.weekday().to_monday_zero_offset() as usize,
@@ -3830,7 +4106,7 @@ async fn maintain_blocklist(core: Arc<Core>) {
             continue;
         }
         if url_changed {
-            tracing::info!(url = %settings.url, "the block list URL changed, fetching it");
+            tracing::info!("the block list URL changed, fetching it");
         }
 
         match download(&settings).await {
@@ -3843,18 +4119,30 @@ async fn maintain_blocklist(core: Arc<Core>) {
                 installed_from = settings.url.clone();
                 installed_whitelist = settings.whitelisted.clone();
             }
-            Err(err) => tracing::warn!(error = %err, url = %settings.url,
-                "could not download the block list"),
+            // Not the URL: iblocklist's carries an account name and a pin.
+            Err(err) => tracing::warn!(error = %err, "could not download the block list"),
         }
     }
 }
 
-/// Fetches the list, retrying as the configuration says.
+/// Fetches every list, retrying each as the configuration says, and makes one
+/// of them.
 async fn download(settings: &blocklist::Settings) -> Result<Vec<u8>, blocklist::Error> {
+    let mut lists = Vec::new();
+    for url in settings.urls() {
+        lists.push(download_one(settings, &url).await?);
+    }
+    blocklist::merge(&lists)
+}
+
+async fn download_one(
+    settings: &blocklist::Settings,
+    url: &str,
+) -> Result<Vec<u8>, blocklist::Error> {
     let mut last = String::from("no attempt was made");
     for attempt in 1..=settings.try_times.max(1) {
         match http_client()
-            .get(&settings.url)
+            .get(url)
             .timeout(Duration::from_secs(settings.timeout))
             .send()
             .await
@@ -3936,6 +4224,147 @@ async fn record_import(core: &Core, ranges: i64) {
 
 #[cfg(test)]
 mod tests {
+
+    // ------------------------------------------------ removal decisions
+
+    /// A torrent that finished an hour ago, announcing to one tracker.
+    fn finished() -> redeluge_libtorrent::TorrentStatus {
+        redeluge_libtorrent::TorrentStatus {
+            info_hash: "a".repeat(40),
+            name: "test".to_owned(),
+            save_path: "/downloads".to_owned(),
+            state: redeluge_libtorrent::TorrentState::Seeding,
+            progress: 1.0,
+            flags: 0,
+            download_rate: 0,
+            upload_rate: 0,
+            download_payload_rate: 0,
+            upload_payload_rate: 0,
+            num_peers: 0,
+            num_seeds: 0,
+            num_complete: 0,
+            num_incomplete: 0,
+            connect_candidates: 0,
+            total_done: 100,
+            total_wanted: 100,
+            total_wanted_done: 100,
+            total_payload_download: 100,
+            total_payload_upload: 0,
+            all_time_download: 100,
+            all_time_upload: 0,
+            active_time: 3600,
+            seeding_time: 3600,
+            time_since_download: 3600,
+            time_since_upload: 0,
+            added_time: 1_700_000_000,
+            completed_time: 1_700_000_000,
+            finished_time: 3600,
+            last_seen_complete: 0,
+            next_announce: 0,
+            distributed_copies: 0.0,
+            queue_position: 0,
+            seed_rank: 0,
+            storage_mode: 0,
+            is_finished: true,
+            is_seeding: true,
+            is_paused: false,
+            has_metadata: true,
+            moving_storage: false,
+            current_tracker: "udp://tracker.example.org:6969/announce".to_owned(),
+            error: None,
+            error_file: None,
+            num_pieces: 1,
+            piece_length: 100,
+            total_size: 100,
+            num_files: 1,
+        }
+    }
+
+    fn rule(json: serde_json::Value) -> tracker::Options {
+        serde_json::from_value::<tracker::Options>(json)
+            .expect("options")
+            .sane()
+    }
+
+    const NOW: f64 = 1_700_000_000.0 + 7200.0;
+
+    #[test]
+    fn a_finished_torrent_goes_once_its_delay_is_up_and_keeps_its_files_if_asked() {
+        let status = finished();
+        let done = tracker::finished_at(status.completed_time, status.added_time, true);
+        let soon = rule(serde_json::json!({"auto_remove": true, "remove_after_hours": 1.0}));
+        assert!(matches!(
+            removal_due(&soon, &status, done, None, NOW),
+            Some((false, Why::Finished))
+        ));
+        let later = rule(serde_json::json!({"auto_remove": true, "remove_after_hours": 5.0}));
+        assert!(removal_due(&later, &status, done, None, NOW).is_none());
+    }
+
+    #[test]
+    fn a_download_whose_tracker_is_down_goes_with_or_without_its_files() {
+        let mut status = finished();
+        status.is_finished = false;
+        status.is_seeding = false;
+        let down = Some(1_700_000_000.0);
+        let with = rule(serde_json::json!({"remove_when_down": true, "remove_down_hours": 1.0}));
+        assert!(matches!(
+            removal_due(&with, &status, 0.0, down, NOW),
+            Some((true, Why::TrackerDown))
+        ));
+        let keep = rule(serde_json::json!({
+            "remove_when_down": true, "remove_down_hours": 1.0, "remove_down_data": false
+        }));
+        assert!(matches!(
+            removal_due(&keep, &status, 0.0, down, NOW),
+            Some((false, Why::TrackerDown))
+        ));
+        // A tracker that answers is not down.
+        assert!(removal_due(&with, &status, 0.0, None, NOW).is_none());
+    }
+
+    #[test]
+    fn a_label_can_remove_like_a_tracker_unless_it_says_never() {
+        let options: label::Options = serde_json::from_value(serde_json::json!({
+            "auto_remove": true, "remove_after_hours": 1.0, "remove_data": true
+        }))
+        .expect("label options");
+        let removal = options.removal_rule().expect("a rule");
+        let status = finished();
+        let done = tracker::finished_at(status.completed_time, status.added_time, true);
+        assert!(matches!(
+            removal_due(&removal, &status, done, None, NOW),
+            Some((true, Why::Finished))
+        ));
+
+        let protected = label::Options {
+            never_remove: true,
+            ..options
+        };
+        assert!(protected.removal_rule().is_none());
+    }
+
+    #[test]
+    fn a_labels_seed_time_pauses_or_removes() {
+        let pause: label::Options = serde_json::from_value(serde_json::json!({
+            "apply_seed_time": true, "seed_hours": 2.0
+        }))
+        .expect("label options");
+        assert_eq!(pause.seed_limit(), Some((7200, None)));
+
+        let remove = label::Options {
+            seed_action: "remove".into(),
+            seed_remove_data: true,
+            ..pause.clone()
+        };
+        assert_eq!(remove.seed_limit(), Some((7200, Some(true))));
+
+        let off = label::Options {
+            apply_seed_time: false,
+            ..pause
+        };
+        assert_eq!(off.seed_limit(), None);
+    }
     use super::*;
 
     /// Feeds one domain a run of health words and collects what got said.

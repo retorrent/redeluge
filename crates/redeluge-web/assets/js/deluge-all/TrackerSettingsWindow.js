@@ -361,7 +361,9 @@ Deluge.TrackerSettingsWindow = Ext.extend(Deluge.SectionedWindow, {
         if (options['remove_when_down']) {
             lines.push(
                 String.format(
-                    _('{0} unfinished would be removed with their files if this tracker stays down for {1}.'),
+                    options['remove_down_data'] === false
+                        ? _('{0} unfinished would be removed, their files kept, if this tracker stays down for {1}.')
+                        : _('{0} unfinished would be removed with their files if this tracker stays down for {1}.'),
                     this.torrents.length - finished.length,
                     ftime(options['remove_down_hours'] * 3600) || _('any time at all')
                 )
@@ -868,7 +870,7 @@ Deluge.TrackerSettingsWindow.RULES = [
         key: 'remove_when_down',
         section: _('Tracker down'),
         title: _('Remove downloads when the tracker is down'),
-        boxLabel: _('Remove unfinished downloads, with their files'),
+        boxLabel: _('Remove unfinished downloads'),
         note: _(
             'Once this tracker has been down this long, counted from when it stopped answering. Finished torrents are not touched, and a label that refuses removals still wins. The files deleted are partial downloads that cannot be finished without the tracker.'
         ),
@@ -879,6 +881,16 @@ Deluge.TrackerSettingsWindow.RULES = [
                 fieldLabel: _('Down for:'),
                 width: 220,
                 value: 24,
+            },
+            {
+                name: 'remove_down_data',
+                xtype: 'checkbox',
+                hideLabel: true,
+                dflt: true,
+                boxLabel: _('Delete the partial files as well'),
+                warn: _(
+                    'The files will be deleted from disk. There is no undo, and nothing else is asked first.'
+                ),
             },
         ],
     },
@@ -909,6 +921,78 @@ Deluge.TrackerSettingsWindow.RULES = [
                 xtype: 'checkbox',
                 hideLabel: true,
                 boxLabel: _('Delete the downloaded files as well'),
+                warn: _(
+                    'The files will be deleted from disk. There is no undo, and nothing else is asked first.'
+                ),
+            },
+        ],
+    },
+    {
+        key: 'apply_stuck',
+        section: _('Stalled'),
+        title: _('Downloads that never start'),
+        boxLabel: _('Act on downloads that get nowhere'),
+        note: _(
+            'The same rule as in a label and in Preferences, Queue, for this tracker. A label with its own rule still wins over this one, and this one over the daemon’s. Hours are counted in time spent trying.'
+        ),
+        fields: [
+            {
+                name: 'stuck_hours',
+                xtype: 'durationfield',
+                fieldLabel: _('Nothing arriving for:'),
+                width: 220,
+                value: 0,
+            },
+            {
+                name: 'stuck_max_progress',
+                xtype: 'spinnerfield',
+                fieldLabel: _('And no further than (%):'),
+                labelSeparator: '',
+                width: 80,
+                minValue: 0,
+                maxValue: 100,
+                value: 0,
+            },
+            {
+                name: 'stuck_dead_only',
+                xtype: 'checkbox',
+                hideLabel: true,
+                boxLabel: _('Only when the tracker says nobody has it (Dead)'),
+            },
+            {
+                name: 'stuck_action',
+                xtype: 'combo',
+                fieldLabel: _('Then:'),
+                labelSeparator: '',
+                width: 200,
+                mode: 'local',
+                triggerAction: 'all',
+                editable: false,
+                valueField: 'id',
+                displayField: 'text',
+                dflt: 'pause',
+                store: new Ext.data.ArrayStore({
+                    idIndex: 0,
+                    fields: ['id', 'text'],
+                    data: [
+                        ['pause', _('Pause it')],
+                        ['remove', _('Remove it')],
+                    ],
+                }),
+            },
+            {
+                name: 'stuck_label',
+                xtype: 'textfield',
+                fieldLabel: _('Put it in label:'),
+                labelSeparator: '',
+                width: 160,
+            },
+            {
+                name: 'stuck_remove_data',
+                xtype: 'checkbox',
+                hideLabel: true,
+                dflt: true,
+                boxLabel: _('Delete their files as well (when removing)'),
                 warn: _(
                     'The files will be deleted from disk. There is no undo, and nothing else is asked first.'
                 ),

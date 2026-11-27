@@ -70,10 +70,17 @@ impl Settings {
     }
 
     pub fn load(config_dir: &Path) -> Self {
-        std::fs::read_to_string(Self::path(config_dir))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let path = Self::path(config_dir);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        // Said out loud: read as empty, the next save would write the empty
+        // version over every label's API key.
+        serde_json::from_str(&text).unwrap_or_else(|err| {
+            tracing::error!(path = %path.display(), error = %err,
+                "arr.json is not valid; no *arr is linked until it is fixed");
+            Self::default()
+        })
     }
 
     pub fn save(&self, config_dir: &Path) -> std::io::Result<()> {
