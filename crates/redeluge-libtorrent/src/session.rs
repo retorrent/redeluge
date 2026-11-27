@@ -96,7 +96,9 @@ pub struct SessionSettings {
     /// default of memory-mapping every file. Mapped files count in the
     /// daemon's resident memory, which then grows to fill whatever RAM is
     /// free, and they behave worst on FUSE and network mounts, which is where
-    /// archived torrents live. Fixed for the life of the session.
+    /// archived torrents live. But the posix back-end is single-threaded: all
+    /// disk I/O and hashing runs on the network thread, so a slow disk stalls
+    /// every session call. Off by default. Fixed for the life of the session.
     pub posix_disk_io: bool,
 }
 
@@ -112,7 +114,7 @@ impl Default for SessionSettings {
             // Matches the Python daemon, which raised it from libtorrent's
             // default precisely because alerts were being lost.
             alert_queue_size: 10_000,
-            posix_disk_io: true,
+            posix_disk_io: false,
         }
     }
 }

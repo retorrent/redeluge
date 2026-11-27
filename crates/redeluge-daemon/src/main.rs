@@ -167,20 +167,26 @@ fn spawn_auth_watcher(core: Arc<Core>) {
     });
 }
 
-/// `REDELUGE_DISK_IO`: `posix` (the default) or `mmap`, libtorrent 2.0's own
-/// default. Anything else is a typo, and falls back to the default with a
-/// warning rather than refusing to start.
+/// `REDELUGE_DISK_IO`: `mmap` (the default, libtorrent 2.0's own) or `posix`.
+/// Anything else is a typo, and falls back to the default with a warning
+/// rather than refusing to start.
+///
+/// mmap is the default because libtorrent's posix back-end is single-threaded:
+/// every read, write and hash check runs on the network thread, and every
+/// call this daemon makes into the session waits for that thread. On a slow
+/// disk, or an rclone mount, a recheck after a restart froze the RPC for as
+/// long as it took, and the Web UI and the *arrs saw a dead daemon.
 fn posix_disk_io(value: Option<&str>) -> bool {
     let value = value.map(str::trim).unwrap_or("");
     let posix = match value.to_ascii_lowercase().as_str() {
-        "" | "posix" => true,
-        "mmap" => false,
+        "posix" => true,
+        "" | "mmap" => false,
         _ => {
             tracing::warn!(
                 value,
-                "REDELUGE_DISK_IO is neither posix nor mmap; using posix"
+                "REDELUGE_DISK_IO is neither mmap nor posix; using mmap"
             );
-            true
+            false
         }
     };
     tracing::info!(
@@ -212,12 +218,12 @@ mod tests {
     use super::posix_disk_io;
 
     #[test]
-    fn disk_io_defaults_to_posix_and_only_mmap_turns_it_off() {
-        assert!(posix_disk_io(None));
-        assert!(posix_disk_io(Some("")));
-        assert!(posix_disk_io(Some("posix")));
-        assert!(posix_disk_io(Some("typo")));
+    fn disk_io_defaults_to_mmap_and_only_posix_turns_it_on() {
+        assert!(!posix_disk_io(None));
+        assert!(!posix_disk_io(Some("")));
         assert!(!posix_disk_io(Some("mmap")));
-        assert!(!posix_disk_io(Some(" MMAP ")));
+        assert!(!posix_disk_io(Some("typo")));
+        assert!(posix_disk_io(Some("posix")));
+        assert!(posix_disk_io(Some(" POSIX ")));
     }
 }

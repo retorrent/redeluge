@@ -31,19 +31,21 @@ RUN apt-get update \
 
 WORKDIR /src
 
-# Dependencies in their own layer, so editing the application does not refetch
-# them. Building them separately would need dummy sources, which go stale in
-# ways that are hard to see; fetching is most of the wait and none of the risk.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY contract ./contract
 COPY tools ./tools
-RUN cargo fetch --locked
-
-RUN cargo build --release --locked --bin redeluged --bin redeluge-web
+# Cache mounts keep the registry and the compiled dependencies between builds,
+# so editing one source file rebuilds the workspace crates, not all ~270. The
+# target directory is a cache, so the binaries are copied out of it.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --bin redeluged --bin redeluge-web \
+    && mkdir -p /out \
+    && cp target/release/redeluged target/release/redeluge-web /out/
 
 # The Web UI assets must have made it into the binary, or the page loads empty.
-RUN test "$(strings target/release/redeluge-web | grep -c 'deluge-all')" -gt 0
+RUN test "$(strings /out/redeluge-web | grep -c 'deluge-all')" -gt 0
 
 # -------------------------------------------------------------- runtime stage
 FROM debian:${DEBIAN_TAG}
@@ -80,8 +82,8 @@ RUN apt-get update \
     && groupadd -g 1000 redeluge \
     && useradd -u 1000 -g redeluge -d /config -s /usr/sbin/nologin redeluge
 
-COPY --from=builder /src/target/release/redeluged /usr/local/bin/redeluged
-COPY --from=builder /src/target/release/redeluge-web /usr/local/bin/redeluge-web
+COPY --from=builder /out/redeluged /usr/local/bin/redeluged
+COPY --from=builder /out/redeluge-web /usr/local/bin/redeluge-web
 COPY --from=builder /src/tools/migrate_state.py /usr/local/share/redeluge/migrate_state.py
 
 COPY docker/entrypoint.sh docker/run.sh /app/

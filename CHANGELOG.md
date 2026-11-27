@@ -8,6 +8,18 @@ version the daemon reports to clients. It reported Deluge's `2.2.1` until then;
 a client that checks the version to decide whether it can speak to this daemon
 may refuse the new one.
 
+## [Unreleased]
+
+### Fixed
+
+- **The daemon no longer freezes for up to an hour after a restart.**
+  1.12.0 made libtorrent's posix disk back-end the default, and that back-end
+  is single-threaded: every read, write and hash check runs on libtorrent's
+  network thread, which every RPC call waits on. On a slow disk or an rclone
+  mount, rechecking after a restart blocked it, the Web UI showed "Lost
+  Connection" and Sonarr/Radarr timed out. `mmap` is the default again;
+  `REDELUGE_DISK_IO=posix` still selects the other back-end.
+
 ## [1.12.0] — 2026-11-06
 
 ### Changed

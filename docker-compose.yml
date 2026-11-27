@@ -19,8 +19,10 @@ services:
       # the Deluge images use and is translated for you.
       RUST_LOG: ${RUST_LOG:-}
       DELUGE_LOGLEVEL: ${DELUGE_LOGLEVEL:-info}
-      # posix (default) or mmap: how libtorrent reads and writes files.
-      REDELUGE_DISK_IO: ${REDELUGE_DISK_IO:-posix}
+      # mmap (default) or posix: how libtorrent reads and writes files. posix
+      # does all disk I/O on libtorrent's network thread, so a slow disk or an
+      # rclone mount freezes the RPC while it rechecks or writes.
+      REDELUGE_DISK_IO: ${REDELUGE_DISK_IO:-mmap}
       # Applied on first boot only, unless DELUGE_WEB_PASSWORD_RESET=1.
       DELUGE_WEB_PASSWORD: ${DELUGE_WEB_PASSWORD:?copy .env.example to .env and set a web password}
       DELUGE_WEB_PASSWORD_RESET: ${DELUGE_WEB_PASSWORD_RESET:-0}

@@ -896,6 +896,7 @@
                 menu.add({
                     itemId: 'label-filter',
                     text: _('Show labels'),
+                    iconCls: 'icon-label',
                     menu: { items: items },
                 });
             });
