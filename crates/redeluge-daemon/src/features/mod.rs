@@ -3742,18 +3742,16 @@ fn kib_to_bytes(rate: f64) -> i64 {
 
 /// The local weekday, Monday as 0, and the hour.
 fn local_weekday_and_hour() -> (usize, usize) {
-    use chrono::{Datelike, Local, Timelike};
-    let now = Local::now();
+    let now = jiff::Zoned::now();
     (
-        now.weekday().num_days_from_monday() as usize,
+        now.weekday().to_monday_zero_offset() as usize,
         now.hour() as usize,
     )
 }
 
 fn seconds_to_the_next_hour() -> u64 {
-    use chrono::{Local, Timelike};
-    let now = Local::now();
-    let past = u64::from(now.minute()) * 60 + u64::from(now.second());
+    let now = jiff::Zoned::now();
+    let past = now.minute() as u64 * 60 + now.second() as u64;
     // Never zero: waking exactly on the hour twice would apply the same state
     // twice and, worse, spin if the clock reads the same second again.
     3600u64.saturating_sub(past).max(1)

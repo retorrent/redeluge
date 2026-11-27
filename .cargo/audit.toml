@@ -1,0 +1,5 @@
+[advisories]
+# cookie 0.16 is pinned by actix-web 4. The advisory covers private (encrypted)
+# cookie jars only; actix-web enables just `percent-encode`, so the affected
+# code is not compiled. Drop this once actix-web moves to cookie >= 0.18.3.
+ignore = ["RUSTSEC-2026-0594"]

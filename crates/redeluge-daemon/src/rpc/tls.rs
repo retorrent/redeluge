@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustls::ServerConfig;
+use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 #[derive(Debug, thiserror::Error)]
@@ -93,16 +94,19 @@ pub fn server_config(config_dir: &Path) -> Result<ServerConfig> {
 }
 
 fn build(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> {
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<std::result::Result<_, _>>()
         .map_err(|err| Error::Unusable(err.to_string()))?;
     if certs.is_empty() {
         return Err(Error::Unusable("no certificate in the file".to_owned()));
     }
 
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-        .map_err(|err| Error::Unusable(err.to_string()))?
-        .ok_or_else(|| Error::Unusable("no private key in the file".to_owned()))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|err| match err {
+        rustls_pki_types::pem::Error::NoItemsFound => {
+            Error::Unusable("no private key in the file".to_owned())
+        }
+        other => Error::Unusable(other.to_string()),
+    })?;
 
     ServerConfig::builder()
         .with_no_client_auth()
@@ -152,7 +156,7 @@ pub fn fingerprint(config_dir: &Path) -> Result<String> {
         path: path.clone(),
         source,
     })?;
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut pem.as_bytes())
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<std::result::Result<_, _>>()
         .map_err(|err| Error::Unusable(err.to_string()))?;
     let first = certs

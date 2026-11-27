@@ -22,8 +22,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
 tokio-rustls.workspace = true
 rustls.workspace = true
-rustls-pki-types = "1"
-rustls-pemfile = "2"
+rustls-pki-types = { version = "1", features = ["std"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -36,15 +35,15 @@ scrypt = { version = "0.11", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
 # The schedule is in local time, which needs the zone database rather than a
 # fixed offset: a rule written for 9am has to still mean 9am after a clock
-# change. Only the clock, none of the formatting or parsing.
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# change. jiff reads the system zone database; chrono is unmaintained.
+jiff = "0.2"
 # Block lists are distributed gzipped, and iblocklist also offers zip. Pure
 # Rust in both cases: bzip2 would mean a C dependency for a format no list
 # actually uses.
 flate2 = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # Peer countries. The database is not shipped, only read if one is provided.
-maxminddb = "0.24"
+maxminddb = "0.33"
 
 [dev-dependencies]
 tempfile = "3"

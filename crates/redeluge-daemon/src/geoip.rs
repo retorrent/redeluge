@@ -71,17 +71,18 @@ impl CountryLookup {
     /// per poll, for as long as the Peers tab is open. A database that has the
     /// code and no name is normal, so the name can be absent on its own.
     pub fn country_and_name_of(&self, address: IpAddr) -> (Option<String>, Option<String>) {
-        let Ok(found) = self.reader.lookup::<maxminddb::geoip2::Country>(address) else {
+        let Ok(Some(found)) = self
+            .reader
+            .lookup(address)
+            .and_then(|result| result.decode::<maxminddb::geoip2::Country>())
+        else {
             return (None, None);
         };
-        let Some(country) = found.country else {
-            return (None, None);
-        };
-        let code = country.iso_code.map(str::to_owned);
-        let name = country
-            .names
-            .and_then(|names| names.get("en").map(|name| (*name).to_owned()));
-        (code, name)
+        let country = found.country;
+        (
+            country.iso_code.map(str::to_owned),
+            country.names.english.map(str::to_owned),
+        )
     }
 
     /// The two-letter country code for an address.
