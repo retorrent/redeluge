@@ -403,7 +403,7 @@ async fn forward(method: &str, params: &[Json], state: &SharedState) -> ApiResul
         .ok_or_else(|| ApiError::remote("not connected to a daemon"))?;
 
     let args: Vec<Value> = params.iter().map(json_to_rencode).collect();
-    match connection.client.call(method, args).await {
+    match logged(method, connection.client.call(method, args)).await {
         Ok(value) => Ok(rencode_into_json(value)),
         // The daemon's traceback is deliberately not forwarded: it names paths
         // and versions, and the browser has no use for it.
@@ -479,13 +479,35 @@ async fn answers_combined_poll(state: &SharedState) -> bool {
 pub async fn call_daemon(method: &str, args: Vec<Value>, state: &SharedState) -> Option<Value> {
     let guard = state.daemon.read().await;
     let connection = guard.as_ref()?;
-    match connection.client.call(method, args).await {
-        Ok(value) => Some(value),
-        Err(err) => {
-            tracing::debug!(method, error = %err, "daemon call failed");
-            None
-        }
+    logged(method, connection.client.call(method, args))
+        .await
+        .ok()
+}
+
+/// Slower than this, a daemon call is worth a line: a stalled daemon used to
+/// show only as the browser giving up.
+const SLOW_CALL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A daemon call, logged when it is slow or the connection fails. An error the
+/// daemon itself returned is logged by the daemon, so only at debug here.
+async fn logged<T>(
+    method: &str,
+    call: impl std::future::Future<Output = Result<T, redeluge_rpc::client::Error>>,
+) -> Result<T, redeluge_rpc::client::Error> {
+    let started = std::time::Instant::now();
+    let outcome = call.await;
+    let took = started.elapsed();
+    if took >= SLOW_CALL {
+        tracing::warn!(method, ms = took.as_millis() as u64, "slow daemon call");
     }
+    match &outcome {
+        Err(redeluge_rpc::client::Error::Remote(failure)) => {
+            tracing::debug!(method, error = %failure, "the daemon refused a call");
+        }
+        Err(err) => tracing::warn!(method, error = %err, "daemon call failed"),
+        Ok(_) => {}
+    }
+    outcome
 }
 
 async fn web_connect(call: &JsonRequest, state: &SharedState) -> ApiResult {
@@ -1611,7 +1633,7 @@ async fn forward_bytes(
         Value::Bytes(dump),
         json_to_rencode(&options),
     ];
-    match connection.client.call(method, args).await {
+    match logged(method, connection.client.call(method, args)).await {
         Ok(value) => Ok(rencode_to_json(&value)),
         Err(redeluge_rpc::client::Error::Remote(failure)) => {
             Err(ApiError::remote(failure.to_string()))

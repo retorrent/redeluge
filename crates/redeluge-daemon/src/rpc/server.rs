@@ -329,6 +329,10 @@ impl Server {
                 let _permit = permit;
                 let outcome =
                     Self::run_authorised(handler.as_ref(), &context, &method, args, kwargs).await;
+                if let Err(err) = &outcome {
+                    tracing::warn!(method, user = %context.username, kind = %err.exception,
+                        error = %err.message, "call failed");
+                }
                 if let Some(frame) = Self::reply_frame(id, outcome) {
                     let _ = outbound.send(frame).await;
                 }
@@ -413,7 +417,7 @@ impl Server {
                 let level = handler.authenticate(username, password).await?;
                 context.username = username.to_owned();
                 context.level = level;
-                tracing::info!(
+                tracing::debug!(
                     session_id = context.session_id,
                     username,
                     level = level.as_i64(),

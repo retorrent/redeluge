@@ -234,6 +234,9 @@ pub struct Torrent {
     /// Resumed by hand while held for an upload: not held again until that
     /// upload is over. Somebody pressing Resume outranks the rule.
     pub upload_hold_declined: bool,
+    /// The last tracker error written to the log, so a dead tracker is one
+    /// line rather than one per announce. Cleared when a tracker answers.
+    pub tracker_logged: String,
 }
 
 /// Which status keys a caller asked for.
@@ -292,6 +295,7 @@ impl Torrent {
             archive_retry_at: 0.0,
             archive_note: String::new(),
             upload_hold_declined: false,
+            tracker_logged: String::new(),
         }
     }
 

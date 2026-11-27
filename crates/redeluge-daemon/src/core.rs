@@ -619,6 +619,21 @@ impl Core {
         // Kept so the torrent can be restored after a restart. Without it a
         // torrent added from a file comes back as nothing at all.
         let torrent_file = request.torrent_file.clone();
+        // For the log line once the add is done. Hash and details only, never
+        // the torrent's name.
+        let source = if torrent_file.is_empty() {
+            "magnet"
+        } else {
+            "file"
+        };
+        let (log_path, log_label, log_paused) = (
+            request.save_path.clone(),
+            options.label.clone(),
+            options.paused,
+        );
+        // Known before the add for a file, so a refusal can say which torrent.
+        let known =
+            redeluge_libtorrent::Session::torrent_file_info_hash(&torrent_file).unwrap_or_default();
 
         // Read before the session is locked, because both want the config.
         let (queue_to_top, keep_a_copy, identity) = {
@@ -717,10 +732,27 @@ impl Core {
                 let _ = state.save_state();
                 Ok::<Result<String, String>, redeluge_libtorrent::Error>(Ok(id))
             })
-            .await
-            .map_err(|err| RpcError::invalid_argument(err.to_string()))?
-            .map_err(|err| RpcError::invalid_argument(err.to_string()))?
-            .map_err(|reason| RpcError::new("AddTorrentError", format!("{BANNED}{reason}")))?;
+            .await;
+        let id = match id {
+            Ok(Ok(Ok(id))) => id,
+            Ok(Ok(Err(reason))) => {
+                tracing::warn!(torrent = %known, source, reason = %reason, "torrent refused: banned");
+                return Err(RpcError::new(
+                    "AddTorrentError",
+                    format!("{BANNED}{reason}"),
+                ));
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(torrent = %known, source, error = %err, "could not add a torrent");
+                return Err(RpcError::invalid_argument(err.to_string()));
+            }
+            Err(err) => {
+                tracing::error!(torrent = %known, source, error = %err, "could not add a torrent");
+                return Err(RpcError::invalid_argument(err.to_string()));
+            }
+        };
+        tracing::info!(torrent = %id, source, save_path = %log_path, label = %log_label,
+            paused = log_paused, "torrent added");
 
         self.manager.announce(Event::TorrentAdded {
             torrent_id: id.clone(),
@@ -792,7 +824,6 @@ impl Core {
                 // call over the add would throw that away. The caller is told
                 // by the absent id, and the reason is in the log.
                 Err(err) => tracing::warn!(
-                    name = %name,
                     error = %err.message,
                     "the torrent was created but could not be added"
                 ),
@@ -1049,6 +1080,8 @@ impl Rpc for Core {
                     Some(Value::Str(single)) => vec![single.clone()],
                     _ => return Err(RpcError::invalid_argument("a torrent id is required")),
                 };
+                tracing::info!(torrents = ?ids, by = %context.username,
+                    "{}", if pause { "paused" } else { "resumed" });
 
                 self.manager
                     .with(move |state| {
@@ -1110,10 +1143,15 @@ impl Rpc for Core {
 
             "core.force_recheck" => {
                 let ids = torrent_ids(&args, 0);
+                let by = context.username.clone();
                 self.manager
                     .with(move |state| {
                         for id in ids {
-                            let _ = state.session.force_recheck(&id);
+                            match state.session.force_recheck(&id) {
+                                Ok(()) => tracing::info!(torrent = %id, %by, "recheck started"),
+                                Err(err) => tracing::warn!(torrent = %id, error = %err,
+                                    "could not start a recheck"),
+                            }
                         }
                     })
                     .await
@@ -1137,13 +1175,20 @@ impl Rpc for Core {
             "core.move_storage" => {
                 let ids = torrent_ids(&args, 0);
                 let destination = string_arg(&args, 1, "a destination")?;
+                let by = context.username.clone();
                 self.manager
                     .with(move |state| {
                         for id in ids {
-                            if state.session.move_storage(&id, &destination).is_ok() {
-                                if let Some(torrent) = state.torrents.get_mut(&id) {
-                                    torrent.moving_to = Some(destination.clone());
+                            match state.session.move_storage(&id, &destination) {
+                                Ok(()) => {
+                                    tracing::info!(torrent = %id, to = %destination, %by,
+                                        "moving files");
+                                    if let Some(torrent) = state.torrents.get_mut(&id) {
+                                        torrent.moving_to = Some(destination.clone());
+                                    }
                                 }
+                                Err(err) => tracing::warn!(torrent = %id, to = %destination,
+                                    error = %err, "could not start a move"),
                             }
                         }
                     })
@@ -1721,8 +1766,8 @@ impl Rpc for Core {
                     let mut failed = Vec::new();
                     for name in names {
                         match crate::cleanup::delete(&dir, &name, &claimed) {
-                            Ok(()) => tracing::info!(%by, path = %dir.join(&name).display(),
-                                "deleted: nothing of any torrent's"),
+                            Ok(()) => tracing::info!(%by, dir = %dir.display(),
+                                "deleted an orphan: nothing of any torrent's"),
                             Err(reason) => failed.push(Value::Dict(vec![
                                 (Value::Str("name".into()), Value::Str(name)),
                                 (Value::Str("error".into()), Value::Str(reason)),
@@ -2120,6 +2165,8 @@ impl Rpc for Core {
                 let torrent_id = string_arg(&args, 0, "a torrent id")?;
                 let id = normalise_label(&string_arg(&args, 1, "a label")?);
                 self.assign_label(&torrent_id, &id).await?;
+                tracing::info!(torrent = %torrent_id, label = %id, by = %context.username,
+                    "label set");
                 Ok(Value::None)
             }
             // What the daemon did without being asked, newest first. Each rule
@@ -3665,12 +3712,16 @@ impl Core {
         };
         match removed {
             Ok(Ok(())) => {
+                tracing::info!(torrent = %id, with_data, "torrent removed");
                 self.manager.announce(Event::TorrentRemoved {
                     torrent_id: id.to_owned(),
                 });
                 Ok(())
             }
-            Ok(Err(err)) => Err(RpcError::new("InvalidTorrentError", err.to_string())),
+            Ok(Err(err)) => {
+                tracing::warn!(torrent = %id, with_data, error = %err, "could not remove a torrent");
+                Err(RpcError::new("InvalidTorrentError", err.to_string()))
+            }
             Err(err) => Err(RpcError::invalid_argument(err.to_string())),
         }
     }

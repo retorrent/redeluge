@@ -1587,7 +1587,7 @@ async fn start_move(core: &Core, candidate: &RuleMove, reserved: i64, at: f64) -
             tracing::info!(torrent = %candidate.id, by = %candidate.host,
                 destination = %candidate.to, rule = candidate.which, "moving");
             if candidate.hold {
-                tracing::info!(torrent = %candidate.id, name = %candidate.name,
+                tracing::info!(torrent = %candidate.id,
                     "archive: paused until rclone has uploaded it");
             }
             record(
@@ -1851,7 +1851,7 @@ async fn add_from_feed(core: &Core, feed: &rss::Feed, rule: &rss::Rule, item: &r
         match crate::core::fetch(&item.link).await {
             Ok(dump) => redeluge_libtorrent::AddTorrent::from_file(dump, save_path),
             Err(err) => {
-                tracing::warn!(feed = %feed.name, title = %item.title, error = %err.message,
+                tracing::warn!(feed = %feed.name, rule = %rule.name, error = %err.message,
                     "could not download what a feed rule wanted");
                 return;
             }
@@ -1867,7 +1867,7 @@ async fn add_from_feed(core: &Core, feed: &rss::Feed, rule: &rss::Rule, item: &r
                         "could not label a torrent a feed rule added");
                 }
             }
-            tracing::info!(feed = %feed.name, rule = %rule.name, title = %item.title,
+            tracing::info!(torrent = %id, feed = %feed.name, rule = %rule.name,
                 "added from a feed");
             record(
                 core,
@@ -1889,9 +1889,9 @@ async fn add_from_feed(core: &Core, feed: &rss::Feed, rule: &rss::Rule, item: &r
             // A duplicate is the ordinary case when two feeds carry the same
             // release, and it is not a failure worth a warning every pass.
             if err.exception == "AddTorrentError" && err.message.contains("already") {
-                tracing::debug!(title = %item.title, "a feed offered a torrent that is already here");
+                tracing::debug!(feed = %feed.name, "a feed offered a torrent that is already here");
             } else {
-                tracing::warn!(feed = %feed.name, title = %item.title, error = %err.message,
+                tracing::warn!(feed = %feed.name, rule = %rule.name, error = %err.message,
                     "could not add what a feed rule wanted");
             }
         }
@@ -1996,7 +1996,7 @@ async fn keep_archives(core: Arc<Core>) {
             tracing::info!(target = %name, "archive target is back");
         }
         for (id, name, why) in work.paused {
-            tracing::info!(torrent = %id, %name, reason = %why, "archive: paused");
+            tracing::info!(torrent = %id, reason = %why, "archive: paused");
             record(
                 &core,
                 Action::new(rule::ARCHIVE, did::PAUSED, at)
@@ -2005,7 +2005,7 @@ async fn keep_archives(core: Arc<Core>) {
             );
         }
         for (id, name) in work.released {
-            tracing::info!(torrent = %id, %name, "archive: resumed, its target answers again");
+            tracing::info!(torrent = %id, "archive: resumed, its target answers again");
             record(
                 &core,
                 Action::new(rule::ARCHIVE, did::RESUMED, at)
@@ -2014,7 +2014,7 @@ async fn keep_archives(core: Arc<Core>) {
             );
         }
         for (id, name) in work.uploaded {
-            tracing::info!(torrent = %id, %name, "archive: upload done, seeding from the archive");
+            tracing::info!(torrent = %id, "archive: upload done, seeding from the archive");
             record(
                 &core,
                 Action::new(rule::ARCHIVE, did::RESUMED, at)
@@ -2023,7 +2023,7 @@ async fn keep_archives(core: Arc<Core>) {
             );
         }
         for (id, name, target, tries) in &work.failed {
-            tracing::warn!(torrent = %id, %name, archive = %target, tries,
+            tracing::warn!(torrent = %id, archive = %target, tries,
                 "archive: upload failed; at the back of the queue until nothing else is waiting");
             record(
                 &core,
@@ -3411,7 +3411,7 @@ async fn deliver(
                 tracing::info!(
                     kind = %endpoint.kind,
                     event = trigger.as_str(),
-                    torrent = %notice.name,
+                    torrent = %notice.torrent_id,
                     "sent a notification"
                 );
             }

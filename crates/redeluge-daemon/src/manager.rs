@@ -583,6 +583,7 @@ const JOB_WAIT: Duration = Duration::from_millis(10);
 /// now that the loop is quick would be absurd, and doing it before answering
 /// each call is what made the calls slow.
 const SWEEP_EVERY: Duration = Duration::from_millis(250);
+const SUMMARY_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// The session thread: run jobs, drain alerts, save on a timer.
 fn run(
@@ -602,6 +603,7 @@ fn run(
     // Far enough in the past that the first pass sweeps rather than waiting a
     // quarter of a second to notice what was restored.
     let mut last_sweep = Instant::now() - SWEEP_EVERY;
+    let mut last_summary = Instant::now();
 
     loop {
         // Jobs first, and waited for rather than polled: this is the whole of
@@ -661,6 +663,17 @@ fn run(
                 }
             }
             states.retain(|id, _| state.torrents.contains_key(id));
+        }
+
+        // A line now and then that says the daemon is alive and what it holds.
+        // ponytail: counts only; rates would need the full status walk.
+        if last_summary.elapsed() >= SUMMARY_EVERY {
+            last_summary = Instant::now();
+            let mut by_state: BTreeMap<String, usize> = BTreeMap::new();
+            for now in states.values() {
+                *by_state.entry(now.to_string()).or_default() += 1;
+            }
+            tracing::info!(torrents = states.len(), by_state = ?by_state, "summary");
         }
 
         // Seeding rules, checked on a timer rather than on an alert: a ratio
@@ -857,6 +870,31 @@ fn move_on_completion(state: &mut SessionState, id: &str) {
 }
 
 /// Turns a libtorrent alert into daemon state and daemon events.
+/// libtorrent's text for an alert, without the torrent name it starts with.
+///
+/// Logs carry the hash, never the name. When the name cannot be found the
+/// text is withheld rather than risk it.
+fn without_name(state: &SessionState, id: &str, message: &str) -> String {
+    if id.is_empty() {
+        return message.to_owned();
+    }
+    let Ok(status) = state.session.torrent_status(id) else {
+        return "(withheld: the torrent is gone)".to_owned();
+    };
+    match message.strip_prefix(status.name.as_str()) {
+        Some(rest) if !status.name.is_empty() => rest.trim_start_matches([':', ' ']).to_owned(),
+        _ if status.name.is_empty() => message.to_owned(),
+        _ => "(withheld: the message does not start with the torrent name)".to_owned(),
+    }
+}
+
+/// The host of a tracker URL. The rest can hold a private tracker's passkey.
+fn tracker_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', '?']).next().unwrap_or_default();
+    host.rsplit_once('@').map_or(host, |(_, host)| host)
+}
+
 fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F) {
     let id = alert.info_hash.clone().unwrap_or_default();
 
@@ -885,6 +923,7 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
             let _ = state.session.save_resume_data(&id, false);
 
             if !was_finished {
+                tracing::info!(torrent = %id, "download finished");
                 move_on_completion(state, &id);
             }
         }
@@ -900,12 +939,19 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
             }
         }
         AlertKind::SaveResumeDataFailed => {
-            tracing::debug!(torrent = %id, reason = ?alert.error(),
-                "libtorrent could not build resume data");
+            // "Not modified" is libtorrent declining to rebuild data that has
+            // not changed, which is the ordinary case and not a failure.
+            let reason = alert.error().unwrap_or_default();
+            if reason.contains("not modified") {
+                tracing::debug!(torrent = %id, reason, "resume data unchanged");
+            } else {
+                tracing::warn!(torrent = %id, reason, "libtorrent could not build resume data");
+            }
         }
 
         AlertKind::StorageMoved => {
             if let Some(path) = alert.path() {
+                tracing::info!(torrent = %id, to = path, "files moved");
                 if let Some(torrent) = state.torrents.get_mut(&id) {
                     torrent.moving_to = None;
                     torrent.options.save_path = Some(path.to_owned());
@@ -931,6 +977,8 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
             }
         }
         AlertKind::StorageMovedFailed => {
+            tracing::error!(torrent = %id, error = alert.error().unwrap_or("unknown"),
+                "could not move the files");
             if let Some(torrent) = state.torrents.get_mut(&id) {
                 torrent.moving_to = None;
                 torrent.forced_error = Some(
@@ -960,6 +1008,9 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
             }
         }
         AlertKind::FileError => {
+            // The error only: the file's path carries the torrent's name.
+            tracing::error!(torrent = %id, error = alert.error().unwrap_or("unknown"),
+                "file error");
             if let Some(torrent) = state.torrents.get_mut(&id) {
                 torrent.forced_error = Some(alert.error().unwrap_or("file error").to_owned());
             }
@@ -967,6 +1018,12 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
 
         AlertKind::TrackerReply => {
             if let Some(torrent) = state.torrents.get_mut(&id) {
+                if !torrent.tracker_logged.is_empty() {
+                    torrent.tracker_logged.clear();
+                    tracing::info!(torrent = %id,
+                        tracker = tracker_host(alert.tracker_url().unwrap_or_default()),
+                        "tracker answers again");
+                }
                 let peers = alert.num_peers().unwrap_or(0);
                 torrent.tracker_status = format!("Announce OK ({peers} peers)");
             }
@@ -1005,6 +1062,19 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
 
             if !keep {
                 if let Some(torrent) = state.torrents.get_mut(&id) {
+                    // Once per change, not once per announce: a dead tracker
+                    // fails every few minutes for as long as it is dead.
+                    if torrent.tracker_logged != status {
+                        torrent.tracker_logged = status.clone();
+                        tracing::warn!(torrent = %id,
+                        tracker = tracker_host(alert.tracker_url().unwrap_or_default()),
+                        error = alert.error().unwrap_or("unknown"),
+                        "{}", if alert.kind == AlertKind::TrackerError {
+                            "tracker error"
+                        } else {
+                            "tracker warning"
+                        });
+                    }
                     torrent.tracker_status = status.clone();
                 }
                 emit(Event::TorrentTrackerStatus {
@@ -1016,6 +1086,9 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
 
         AlertKind::ExternalIp => {
             if let Some(ip) = alert.external_ip() {
+                if state.external_ip.as_deref() != Some(ip) {
+                    tracing::info!(ip, "external address");
+                }
                 state.external_ip = Some(ip.to_owned());
                 emit(Event::ExternalIp {
                     external_ip: ip.to_owned(),
@@ -1031,11 +1104,12 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
         AlertKind::FastresumeRejected => {
             // The files are not where the resume data said. libtorrent rechecks
             // on its own; saying so in the log is what the operator needs.
-            tracing::warn!(torrent = %id, message = %alert.message,
+            tracing::warn!(torrent = %id, reason = %without_name(state, &id, &alert.message),
                 "resume data rejected, rechecking");
         }
 
         AlertKind::MetadataReceived => {
+            tracing::info!(torrent = %id, "metadata received");
             // A magnet becomes a real torrent here, and the metadata can name
             // trackers the magnet link did not.
             state.forget_trackers(&id);
@@ -1055,9 +1129,37 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
             let _ = state.session.save_resume_data(&id, false);
         }
 
-        AlertKind::Unknown => {
-            tracing::trace!(what = %alert.what, message = %alert.message, "unhandled alert");
+        AlertKind::TorrentChecked => {
+            tracing::info!(torrent = %id, "check finished");
         }
+
+        AlertKind::Performance => {
+            // libtorrent repeats these for as long as the condition lasts.
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) >= 600 {
+                LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(torrent = %id, warning = %without_name(state, &id, &alert.message),
+                    "libtorrent performance warning (repeats hidden for 10 minutes)");
+            }
+        }
+
+        // Not in the contract's alert list, so they arrive by libtorrent's
+        // own name.
+        AlertKind::Unknown => match alert.what.as_str() {
+            "torrent_error" => tracing::error!(torrent = %id,
+                error = %without_name(state, &id, &alert.message), "torrent error"),
+            "listen_failed" => tracing::error!(error = %alert.message,
+                "could not listen for peers"),
+            "listen_succeeded" => tracing::debug!(detail = %alert.message, "listening for peers"),
+            "portmap_error" => tracing::warn!(error = %alert.message, "port mapping failed"),
+            "portmap" => tracing::info!(detail = %alert.message, "port mapped"),
+            _ => tracing::trace!(what = %alert.what,
+                message = %without_name(state, &id, &alert.message), "unhandled alert"),
+        },
 
         _ => {}
     }
@@ -1125,5 +1227,27 @@ impl Manager {
     /// Emits an event without going through the session thread.
     pub fn announce(&self, event: Event) {
         self.emit(event);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::tracker_host;
+
+    #[test]
+    fn a_tracker_is_logged_by_its_host_alone() {
+        assert_eq!(
+            tracker_host("https://t.example.org/abc123passkey/announce"),
+            "t.example.org"
+        );
+        assert_eq!(
+            tracker_host("udp://open.example:1337/announce"),
+            "open.example:1337"
+        );
+        assert_eq!(
+            tracker_host("http://user:pw@t.example/a?passkey=x"),
+            "t.example"
+        );
+        assert_eq!(tracker_host(""), "");
     }
 }
