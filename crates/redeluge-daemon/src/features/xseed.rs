@@ -41,6 +41,32 @@ pub fn targets(settings: &Settings, host: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The trackers named in a `xseed_to` that cannot be searched: not in the
+/// settings, search switched off, or no search address.
+pub fn unsearchable(settings: &Settings) -> Vec<String> {
+    let mut out: Vec<String> = settings
+        .trackers
+        .iter()
+        .filter(|(_, options)| options.xseed)
+        .flat_map(|(host, options)| {
+            options
+                .xseed_to
+                .split(',')
+                .map(str::trim)
+                .filter(move |target| !target.is_empty() && target != host)
+        })
+        .filter(|target| {
+            settings
+                .options(target)
+                .is_none_or(|options| !options.torznab || options.torznab_url.trim().is_empty())
+        })
+        .map(str::to_owned)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Whether any tracker cross-seeds anywhere it can.
 pub fn any(settings: &Settings) -> bool {
     settings
@@ -147,6 +173,7 @@ mod tests {
         );
         assert!(targets(&settings, "off.example").is_empty());
         assert!(targets(&settings, "nobody.example").is_empty());
+        assert_eq!(unsearchable(&settings), vec!["c.example".to_owned()]);
         assert!(any(&settings));
         assert!(!any(&Settings::default()));
     }

@@ -2085,6 +2085,14 @@ async fn cross_seed(core: Arc<Core>) {
     let config_dir = core.config_dir.clone();
     let mut searched = xseed::Searched::load(&config_dir);
     let mut pending: Vec<XseedPending> = Vec::new();
+    // What the last pass found, logged again only when it changes, so a
+    // quiet library is not a line a minute.
+    let mut last: Option<(bool, usize, usize)> = None;
+    tracing::info!(
+        every_secs = 60,
+        searches_per_pass = xseed::SEARCHES_PER_PASS,
+        "cross-seed loop started"
+    );
 
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -2092,7 +2100,17 @@ async fn cross_seed(core: Arc<Core>) {
 
         let settings =
             tracker::Settings::from_config(setting(&core, "tracker").await.as_ref()).sane();
+        for target in xseed::unsearchable(&settings) {
+            warn_once(
+                &format!("xseed target {target}"),
+                "named in a cross-seed rule but has no Torznab search: tick Search and fill its address in that tracker's settings",
+            );
+        }
         if !xseed::any(&settings) {
+            if last != Some((false, 0, 0)) {
+                tracing::info!("cross-seed: no tracker can be cross-seeded, nothing to search");
+            }
+            last = Some((false, 0, 0));
             continue;
         }
         let every_days = settings.xseed_retry_days;
@@ -2110,11 +2128,22 @@ async fn cross_seed(core: Arc<Core>) {
 
         let now = now();
         let mut changed = false;
+        let candidates_len = candidates.len();
         let due: Vec<XseedCandidate> = candidates
             .into_iter()
             .filter(|c| searched.due(&c.id, &c.target, now, every_days))
             .take(xseed::SEARCHES_PER_PASS)
             .collect();
+        let summary = (true, candidates_len, due.len());
+        if last != Some(summary) {
+            tracing::info!(
+                candidates = candidates_len,
+                due = due.len(),
+                retry_days = every_days,
+                "cross-seed pass: finished torrents on a cross-seeding tracker, searched now"
+            );
+            last = Some(summary);
+        }
         for candidate in due {
             // A search that could not be made is made again next pass.
             if let Some(added) = search_cross_seed(&core, &candidate).await {

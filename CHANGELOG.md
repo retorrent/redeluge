@@ -10,6 +10,18 @@ may refuse the new one.
 
 ## [Unreleased]
 
+## [1.13.2] — 2026-11-29
+
+### Added
+
+- **The cross-seed loop says what it is doing**, at `info`: once when it
+  starts, then a `cross-seed pass` line with how many finished torrents could
+  be cross-seeded and how many are searched now, written again only when
+  those numbers change. When no tracker can be cross-seeded it says so.
+- **A cross-seed target that cannot be searched is warned about** once: a
+  tracker named in a rule's *Trackers* list without *Other trackers may
+  cross-seed here* ticked and a Torznab address on that same tracker.
+
 ## [1.13.1] — 2026-11-29
 
 ### Added
