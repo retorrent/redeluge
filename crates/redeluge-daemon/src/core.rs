@@ -3222,6 +3222,8 @@ impl Core {
                 };
                 let idle_since = state.idle_since.get(&wanted).copied().unwrap_or_default();
                 let protected = labels.never_removes(&torrent.options.label);
+                let rule_host =
+                    (!torrent.options.xseed_of.is_empty()).then(|| state.rule_host(&status));
                 let mut out = torrent.status_with_peers(
                     &status,
                     state.session_paused,
@@ -3232,6 +3234,7 @@ impl Core {
                     &rules,
                     &keys,
                     protected,
+                    rule_host.as_deref(),
                 );
                 if let Some((entries, progress, priorities)) = file_list {
                     crate::torrent::put_files(&mut out, &entries, &progress, &priorities);
@@ -3722,7 +3725,13 @@ impl Core {
             let id = id.to_owned();
             self.manager
                 .with(move |state| {
-                    let outcome = state.session.remove_torrent(&id, with_data);
+                    // Files another torrent still seeds are not this one's
+                    // to delete: the last of them to go takes them.
+                    let shared = with_data && !state.sharing_files(&id).is_empty();
+                    if shared {
+                        tracing::info!(torrent = %id, "keeping the files: another torrent seeds them too");
+                    }
+                    let outcome = state.session.remove_torrent(&id, with_data && !shared);
                     // Forgotten only once libtorrent has let go of it.
                     if outcome.is_ok() {
                         state.torrents.remove(&id);
@@ -4053,6 +4062,11 @@ fn status_rows(
         // Before the torrent is borrowed: looking the trackers up may fill
         // the cache that makes the next pass cheap.
         let trackers = state.tracker_list(status, keys.wants("trackers"));
+        let xseed = state
+            .torrents
+            .get(&status.info_hash)
+            .is_some_and(|torrent| !torrent.options.xseed_of.is_empty());
+        let rule_host = xseed.then(|| state.rule_host(status));
         let idle_since = state
             .idle_since
             .get(&status.info_hash)
@@ -4074,6 +4088,7 @@ fn status_rows(
                 rules,
                 keys,
                 protected,
+                rule_host.as_deref(),
             ),
         ));
     }

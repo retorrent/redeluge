@@ -1418,12 +1418,11 @@ fn decide_tracker_work(
         // on. The two have to be the same function or the rule silently never
         // matches. Looked up before the torrent is borrowed, because it may
         // fill the cache behind it.
-        let trackers = state.tracker_list(&status, false);
+        // A cross-seed follows its source's tracker: see `rule_host`.
+        let host = state.rule_host(&status);
         let Some(torrent) = state.torrents.get(&status.info_hash) else {
             continue;
         };
-        let announced = crate::torrent::current_tracker(&status.current_tracker, &trackers);
-        let host = crate::torrent::tracker_host(&announced);
 
         let id = status.info_hash.clone();
 
@@ -1812,7 +1811,13 @@ async fn remove_for_rule(
         let id = id.to_owned();
         core.manager
             .with(move |state| {
-                let outcome = state.session.remove_torrent(&id, with_data);
+                // Files another torrent still seeds are not this one's to
+                // delete: the last of them to go takes them.
+                let shared = with_data && !state.sharing_files(&id).is_empty();
+                if shared {
+                    tracing::info!(torrent = %id, "keeping the files: another torrent seeds them too");
+                }
+                let outcome = state.session.remove_torrent(&id, with_data && !shared);
                 // Only forgotten once libtorrent has let go of it: a torrent
                 // still in the session but gone from the daemon's state is
                 // one nobody can see or remove any more.
@@ -2163,13 +2168,45 @@ fn xseed_candidates(
     settings: &tracker::Settings,
 ) -> Vec<XseedCandidate> {
     let mut out = Vec::new();
-    for status in state.session.all_torrent_status() {
+    let statuses = state.session.all_torrent_status();
+    let own_host = |state: &mut crate::manager::SessionState,
+                    status: &redeluge_libtorrent::TorrentStatus| {
+        let trackers = state.tracker_list(status, false);
+        crate::torrent::tracker_host(&crate::torrent::current_tracker(
+            &status.current_tracker,
+            &trackers,
+        ))
+    };
+    // Where each torrent is already cross-seeded, so its .torrent is not
+    // downloaded again every interval only to be refused as a duplicate.
+    let mut seeded_on = std::collections::BTreeSet::new();
+    for status in &statuses {
+        let source = state
+            .torrents
+            .get(&status.info_hash)
+            .map(|torrent| torrent.options.xseed_of.clone())
+            .unwrap_or_default();
+        if !source.is_empty() {
+            seeded_on.insert((source, own_host(state, status)));
+        }
+    }
+    for status in statuses {
         if !status.is_finished || state.banned.contains(&status.info_hash) {
             continue;
         }
-        let trackers = state.tracker_list(&status, false);
-        let announced = crate::torrent::current_tracker(&status.current_tracker, &trackers);
-        let targets = xseed::targets(settings, &crate::torrent::tracker_host(&announced));
+        // A cross-seed is not searched from: its source is.
+        if state
+            .torrents
+            .get(&status.info_hash)
+            .is_some_and(|torrent| !torrent.options.xseed_of.is_empty())
+        {
+            continue;
+        }
+        let host = own_host(state, &status);
+        let targets: Vec<(String, String)> = xseed::targets(settings, &host)
+            .into_iter()
+            .filter(|(target, _)| !seeded_on.contains(&(status.info_hash.clone(), target.clone())))
+            .collect();
         if targets.is_empty() {
             continue;
         }

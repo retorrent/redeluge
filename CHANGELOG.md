@@ -10,6 +10,30 @@ may refuse the new one.
 
 ## [Unreleased]
 
+## [1.13.3] — 2026-11-29
+
+### Added
+
+- **A cross-seed is marked in the torrent list** with a purple drop before
+  its name, so it is not mistaken for the original.
+
+### Changed
+
+- **A cross-seed follows its source's tracker rules**, not those of the
+  tracker it is seeded on: the two share the files, and the other tracker's
+  move or removal would take them from under the source.
+
+### Fixed
+
+- **Torrents that share files move together.** When one is moved, by a rule,
+  the archive or by hand, the others seeding the same files follow it rather
+  than being left pointing at files that are gone.
+- **Removing with data keeps files another torrent still seeds**, whether a
+  rule or a person removes it; the last of them to go takes the files.
+- **A torrent already cross-seeded on a tracker is not searched there
+  again**, which downloaded its .torrent every interval only to be refused as
+  a duplicate; and a cross-seed is no longer searched from itself.
+
 ## [1.13.2] — 2026-11-29
 
 ### Added

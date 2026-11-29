@@ -126,6 +126,49 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    /// The other torrents seeding this one's files from the same place: its
+    /// cross-seed source and the source's other cross-seeds, or its own.
+    pub fn sharing_files(&self, id: &str) -> Vec<String> {
+        let Some(torrent) = self.torrents.get(id) else {
+            return Vec::new();
+        };
+        let root = if torrent.options.xseed_of.is_empty() {
+            id
+        } else {
+            torrent.options.xseed_of.as_str()
+        };
+        let place = &torrent.options.save_path;
+        self.torrents
+            .iter()
+            .filter(|(other, t)| {
+                other.as_str() != id
+                    && (other.as_str() == root || t.options.xseed_of == root)
+                    && &t.options.save_path == place
+            })
+            .map(|(other, _)| other.clone())
+            .collect()
+    }
+
+    /// The tracker whose rules a torrent follows. A cross-seed follows its
+    /// source's: they share the files, and the other tracker's move or
+    /// removal would take them from under the source.
+    pub fn rule_host(&mut self, status: &LtStatus) -> String {
+        let source = self
+            .torrents
+            .get(&status.info_hash)
+            .map(|torrent| torrent.options.xseed_of.clone())
+            .unwrap_or_default();
+        let source = (!source.is_empty())
+            .then(|| self.session.torrent_status(&source).ok())
+            .flatten();
+        let status = source.as_ref().unwrap_or(status);
+        let trackers = self.tracker_list(status, false);
+        crate::torrent::tracker_host(&crate::torrent::current_tracker(
+            &status.current_tracker,
+            &trackers,
+        ))
+    }
+
     /// Whether removing this torrent with its files has to wait: they are on
     /// an archive that is offline, and a deletion half done on a mount that
     /// comes back is the worst outcome there is.
@@ -1068,6 +1111,19 @@ fn handle_alert<F: Fn(Event)>(state: &mut SessionState, alert: &Alert, emit: &F)
         AlertKind::StorageMoved => {
             if let Some(path) = alert.path() {
                 tracing::info!(torrent = %id, to = path, "files moved");
+                // The torrents sharing these files would be left pointing at
+                // where they were: they follow. Asked before the path changes,
+                // since sharing is being in the same place.
+                for other in state.sharing_files(&id) {
+                    let already = state
+                        .torrents
+                        .get(&other)
+                        .is_some_and(|t| t.moving_to.is_some());
+                    if !already {
+                        tracing::info!(torrent = %other, with = %id, "moving with the torrent it shares files with");
+                        start_completed_move(state, &other, path.to_owned());
+                    }
+                }
                 if let Some(torrent) = state.torrents.get_mut(&id) {
                     torrent.moving_to = None;
                     torrent.options.save_path = Some(path.to_owned());

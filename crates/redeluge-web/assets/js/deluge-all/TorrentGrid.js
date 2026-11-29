@@ -31,9 +31,17 @@
         // here, and a renderer that throws stops the grid's render loop, so
         // one torrent in an unexpected state emptied every row after it.
         var state = archiveIcon(r) || String(r.data['state'] || '').toLowerCase();
+        // A cross-seed shares another torrent's files: a purple drop says
+        // it is not the original.
+        var xseed = r.data['xseed_of']
+            ? '<span class="x-deluge-xseed" title="' +
+              _('Cross-seed: the same files as another torrent') +
+              '"></span>'
+            : '';
         return String.format(
-            '<div class="torrent-name x-deluge-{0}">{1}</div>',
+            '<div class="torrent-name x-deluge-{0}">{1}{2}</div>',
             state.replace(/[^a-z0-9_-]/g, ''),
+            xseed,
             Ext.util.Format.htmlEncode(value || '')
         );
     }
@@ -496,6 +504,7 @@
                 { name: 'archive_state' },
                 { name: 'archive_note' },
                 { name: 'archive_target' },
+                { name: 'xseed_of' },
             ],
         },
 

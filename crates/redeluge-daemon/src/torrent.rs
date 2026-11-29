@@ -337,6 +337,7 @@ impl Torrent {
             &crate::features::tracker::Settings::default(),
             &KeySet::all(),
             false,
+            None,
         )
     }
 
@@ -360,6 +361,7 @@ impl Torrent {
         tracker_rules: &crate::features::tracker::Settings,
         keys: &KeySet,
         protected: bool,
+        rule_host: Option<&str>,
     ) -> BTreeMap<String, Value> {
         let state = self.state(status, session_paused);
         let mut out: BTreeMap<String, Value> = BTreeMap::new();
@@ -645,7 +647,9 @@ impl Torrent {
         // The conditions are the sweep's, and they have to stay the sweep's: a
         // countdown that reaches zero and is followed by nothing is worse than
         // no countdown, because it teaches you not to believe the next one.
-        let (move_at, remove_at) = tracker_countdowns(status, &host, tracker_rules, protected);
+        // A cross-seed counts down on its source's tracker's rules.
+        let (move_at, remove_at) =
+            tracker_countdowns(status, rule_host.unwrap_or(&host), tracker_rules, protected);
         put("tracker_move_at", Value::Float64(move_at));
         put("tracker_remove_at", Value::Float64(remove_at));
 

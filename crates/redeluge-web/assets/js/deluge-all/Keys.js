@@ -62,6 +62,7 @@ Deluge.Keys = {
         'archive_target',
         'tracker_move_at',
         'tracker_remove_at',
+        'xseed_of',
     ],
 
     /**
@@ -184,6 +185,8 @@ Deluge.Keys.Always = [
     'space_paused',
     // The name and progress columns draw a remote seed differently.
     'archive_state',
+    // The name column marks a cross-seed with a drop.
+    'xseed_of',
 ];
 
 /**
