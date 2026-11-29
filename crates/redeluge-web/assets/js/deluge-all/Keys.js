@@ -91,6 +91,7 @@ Deluge.Keys = {
         'owner',
         'public',
         'shared',
+        'xseed_of',
     ],
 
     /**

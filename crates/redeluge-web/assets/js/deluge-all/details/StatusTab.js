@@ -140,6 +140,31 @@ Deluge.details.StatusTab = Ext.extend(Ext.Panel, {
         return note ? line + ' — ' + note : line;
     },
 
+    /**
+     * Which torrent this one cross-seeds. Its name is asked for once per
+     * source and kept, rather than on every poll.
+     */
+    xseedState: function (status) {
+        var source = status.xseed_of;
+        if (!source) return _('No');
+        this.sourceNames = this.sourceNames || {};
+        var name = this.sourceNames[source];
+        if (name === undefined) {
+            this.sourceNames[source] = null;
+            deluge.client.web.get_torrent_status(source, ['name'], {
+                success: function (found) {
+                    this.sourceNames[source] =
+                        (found && found.name) || _('a torrent no longer here');
+                },
+                scope: this,
+            });
+        }
+        return String.format(
+            _('the same files as {0}'),
+            Ext.util.Format.htmlEncode(name || source)
+        );
+    },
+
     onRequestComplete: function (status) {
         seeds =
             status.total_seeds > -1
@@ -185,6 +210,7 @@ Deluge.details.StatusTab = Ext.extend(Ext.Panel, {
         data.idle_state = this.idleState(status);
         data.disk_state = this.diskState(status);
         data.archive_state = this.archiveState(status);
+        data.xseed_state = this.xseedState(status);
 
         var translate_tracker_status = {
             Error: _('Error'),

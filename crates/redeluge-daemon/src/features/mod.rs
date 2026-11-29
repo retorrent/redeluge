@@ -2076,6 +2076,7 @@ struct XseedPending {
     id: String,
     name: String,
     target: String,
+    source: String,
 }
 
 /// Finds each finished torrent on the trackers its own allows cross-seeding
@@ -2193,7 +2194,15 @@ async fn search_cross_seed(core: &Core, candidate: &XseedCandidate) -> Option<Ve
 
     // Only an exact size is worth downloading a .torrent for: that is the
     // whole of the discovery, and it costs the indexer one search.
-    for item in rss::items(&body) {
+    let items = rss::items(&body);
+    let same_size = items
+        .iter()
+        .filter(|item| item.size == candidate.size && !item.link.starts_with("magnet:"))
+        .count();
+    // Hash and tracker only: the name and the search address stay out.
+    tracing::info!(torrent = %candidate.id, tracker = %candidate.target,
+        results = items.len(), same_size, "searched for a cross-seed");
+    for item in items {
         if item.size != candidate.size || item.link.starts_with("magnet:") {
             continue;
         }
@@ -2279,6 +2288,7 @@ async fn search_cross_seed(core: &Core, candidate: &XseedCandidate) -> Option<Ve
             id,
             name: item.title.clone(),
             target: candidate.target.clone(),
+            source: candidate.id.clone(),
         });
         // One is enough: the same files on the same tracker twice is a dupe.
         break;
@@ -2293,6 +2303,7 @@ async fn confirm_cross_seeds(core: &Core, pending: Vec<XseedPending>) -> Vec<Xse
     for cross in pending {
         let verdict = {
             let id = cross.id.clone();
+            let source = cross.source.clone();
             core.manager
                 .with(move |state| {
                     use redeluge_libtorrent::{flags, FlagChange, TorrentState};
@@ -2316,6 +2327,7 @@ async fn confirm_cross_seeds(core: &Core, pending: Vec<XseedPending>) -> Vec<Xse
                     if let Some(torrent) = state.torrents.get_mut(&id) {
                         torrent.options.paused = false;
                         torrent.options.auto_managed = true;
+                        torrent.options.xseed_of = source;
                     }
                     state.mark_dirty();
                     Some(Some(true))

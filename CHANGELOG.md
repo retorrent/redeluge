@@ -10,6 +10,18 @@ may refuse the new one.
 
 ## [Unreleased]
 
+## [1.13.1] — 2026-11-29
+
+### Added
+
+- **A cross-seed says what it cross-seeds.** The torrent's Status tab has a
+  *Cross-seed* row naming the torrent whose files it shares; the link is kept
+  across restarts, and reported as the `xseed_of` status key (the source's
+  hash, empty for a torrent that is not a cross-seed).
+- **Every cross-seed search is logged** at `info`: the hash, the tracker, how
+  many results came back and how many had the right size. Never the name or
+  the search address.
+
 ## [1.13.0] — 2026-11-29
 
 ### Fixed

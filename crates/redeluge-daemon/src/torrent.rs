@@ -133,6 +133,11 @@ pub struct TorrentOptions {
     /// them when a torrent is removed and re-added from resume data.
     #[serde(default)]
     pub trackers: Vec<TrackerOption>,
+
+    /// The torrent this one cross-seeds, by hash: the same files, on another
+    /// tracker. Empty for one that is not a cross-seed. See `xseed.rs`.
+    #[serde(default)]
+    pub xseed_of: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +200,7 @@ impl Default for TorrentOptions {
 
             space_was_managed: true,
             trackers: Vec::new(),
+            xseed_of: String::new(),
         }
     }
 }
@@ -658,6 +664,9 @@ impl Torrent {
         );
         // The other reason a torrent can be paused without anybody asking.
         put("space_paused", Value::Bool(self.options.space_paused));
+        if keys.wants("xseed_of") {
+            put("xseed_of", Value::Str(self.options.xseed_of.clone()));
+        }
         if keys.wants("trackers") {
             put(
                 "trackers",
