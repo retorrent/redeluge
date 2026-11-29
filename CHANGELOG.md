@@ -10,6 +10,8 @@ may refuse the new one.
 
 ## [Unreleased]
 
+## [1.13.0] — 2026-11-29
+
 ### Fixed
 
 - **The daemon no longer freezes for up to an hour after a restart.**
@@ -59,6 +61,16 @@ may refuse the new one.
 - **Several block lists**, merged, in one URL field.
 - **Uploads at once per archive target**, under the global limit.
 - **Ban by name**: wildcard patterns banned on sight, from Banned Torrents.
+- **Cross-seeding between trackers.** A tracker's *Cross-seed* rule names the
+  trackers its finished torrents may also be seeded on; each of those gets a
+  Torznab address (Prowlarr, Jackett) under *Search*. A torrent is searched
+  for by name, and only a result of exactly the same size has its `.torrent`
+  downloaded. It is added over the same files, checked in upload mode so it
+  never writes, and kept only when its file list is identical and every piece
+  is already there; otherwise it is removed and the files are left alone.
+  Searched again every 7 days by default (Preferences, Other,
+  `tracker.xseed_retry_days`). Logs carry the hash and tracker, never the
+  search address, its API key or the torrent's name.
 
 ## [1.12.0] — 2026-11-06
 

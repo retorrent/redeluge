@@ -31,6 +31,7 @@ pub mod scheduler;
 pub mod stuck;
 pub mod tracker;
 pub mod webhook;
+pub mod xseed;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -60,6 +61,7 @@ pub fn spawn(core: Arc<Core>) {
     tokio::spawn(watch_for_a_test_message(Arc::clone(&core)));
     tokio::spawn(maintain_country_database(Arc::clone(&core)));
     tokio::spawn(follow_feeds(Arc::clone(&core)));
+    tokio::spawn(cross_seed(Arc::clone(&core)));
     tokio::spawn(maintain_blocklist(core));
 }
 
@@ -2053,6 +2055,303 @@ async fn add_from_feed(core: &Core, feed: &rss::Feed, rule: &rss::Rule, item: &r
         }
     }
     true
+}
+
+// --------------------------------------------------------------- cross-seed
+
+/// A finished torrent to look for on a tracker it may be cross-seeded to.
+struct XseedCandidate {
+    id: String,
+    name: String,
+    save_path: String,
+    label: String,
+    size: i64,
+    files: Vec<(String, i64)>,
+    target: String,
+    torznab: String,
+}
+
+/// A cross-seed added over the files and still being checked against them.
+struct XseedPending {
+    id: String,
+    name: String,
+    target: String,
+}
+
+/// Finds each finished torrent on the trackers its own allows cross-seeding
+/// to, and seeds the ones whose files are already here. See `xseed.rs`.
+async fn cross_seed(core: Arc<Core>) {
+    let config_dir = core.config_dir.clone();
+    let mut searched = xseed::Searched::load(&config_dir);
+    let mut pending: Vec<XseedPending> = Vec::new();
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        pending = confirm_cross_seeds(&core, pending).await;
+
+        let settings =
+            tracker::Settings::from_config(setting(&core, "tracker").await.as_ref()).sane();
+        if !xseed::any(&settings) {
+            continue;
+        }
+        let every_days = settings.xseed_retry_days;
+        let Ok((candidates, here)) = core
+            .manager
+            .with(move |state| {
+                let here = state.torrents.keys().cloned().collect();
+                (xseed_candidates(state, &settings), here)
+            })
+            .await
+        else {
+            continue;
+        };
+        searched.keep_only(&here);
+
+        let now = now();
+        let mut changed = false;
+        let due: Vec<XseedCandidate> = candidates
+            .into_iter()
+            .filter(|c| searched.due(&c.id, &c.target, now, every_days))
+            .take(xseed::SEARCHES_PER_PASS)
+            .collect();
+        for candidate in due {
+            // A search that could not be made is made again next pass.
+            if let Some(added) = search_cross_seed(&core, &candidate).await {
+                pending.extend(added);
+                searched.remember(&candidate.id, &candidate.target, now);
+                changed = true;
+            }
+        }
+        if changed {
+            searched.save(&config_dir);
+        }
+    }
+}
+
+fn xseed_candidates(
+    state: &mut crate::manager::SessionState,
+    settings: &tracker::Settings,
+) -> Vec<XseedCandidate> {
+    let mut out = Vec::new();
+    for status in state.session.all_torrent_status() {
+        if !status.is_finished || state.banned.contains(&status.info_hash) {
+            continue;
+        }
+        let trackers = state.tracker_list(&status, false);
+        let announced = crate::torrent::current_tracker(&status.current_tracker, &trackers);
+        let targets = xseed::targets(settings, &crate::torrent::tracker_host(&announced));
+        if targets.is_empty() {
+            continue;
+        }
+        let files: Vec<(String, i64)> = state
+            .session
+            .files(&status.info_hash)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|file| (file.path, file.size))
+            .collect();
+        let label = state
+            .torrents
+            .get(&status.info_hash)
+            .map(|torrent| torrent.options.label.clone())
+            .unwrap_or_default();
+        for (target, torznab) in targets {
+            out.push(XseedCandidate {
+                id: status.info_hash.clone(),
+                name: status.name.clone(),
+                save_path: status.save_path.clone(),
+                label: label.clone(),
+                size: files.iter().map(|(_, size)| size).sum(),
+                files: files.clone(),
+                target,
+                torznab,
+            });
+        }
+    }
+    out
+}
+
+/// Searches one tracker for one torrent. `None` when the search itself
+/// failed; otherwise what was added and is waiting for its check.
+async fn search_cross_seed(core: &Core, candidate: &XseedCandidate) -> Option<Vec<XseedPending>> {
+    let url = xseed::search_url(&candidate.torznab, &candidate.name)?;
+    // Not `read_feed`: its warning carries the address, which here holds the
+    // API key and the torrent's name. Logs say the hash and the tracker only.
+    let body = match crate::core::fetch(&url).await.map(String::from_utf8) {
+        Ok(Ok(body)) => body,
+        _ => {
+            warn_once(
+                &format!("xseed search {}", candidate.target),
+                &format!("could not search {} for a cross-seed", candidate.target),
+            );
+            tracing::debug!(torrent = %candidate.id, tracker = %candidate.target,
+                "a cross-seed search failed; trying again next pass");
+            return None;
+        }
+    };
+    let mut added = Vec::new();
+
+    // Only an exact size is worth downloading a .torrent for: that is the
+    // whole of the discovery, and it costs the indexer one search.
+    for item in rss::items(&body) {
+        if item.size != candidate.size || item.link.starts_with("magnet:") {
+            continue;
+        }
+        let dump = match crate::core::fetch(&item.link).await {
+            Ok(dump) => dump,
+            // The error names the link, which carries the tracker's passkey.
+            Err(_) => {
+                tracing::warn!(torrent = %candidate.id, tracker = %candidate.target,
+                    "could not download a cross-seed candidate");
+                continue;
+            }
+        };
+
+        // Paused as far as the saved state goes, so a restart in the middle of
+        // the check brings it back paused rather than downloading.
+        let mut options = core.torrent_defaults().await;
+        options.paused = true;
+        options.auto_managed = false;
+        options.save_path = Some(candidate.save_path.clone());
+        let id = match core
+            .add(
+                AddTorrent::from_file(dump, candidate.save_path.clone()),
+                options,
+            )
+            .await
+        {
+            Ok(id) => id.as_str().unwrap_or_default().to_owned(),
+            // Already here (cross-seeded before, or the same torrent).
+            Err(err) => {
+                tracing::debug!(torrent = %candidate.id, error = %err.message,
+                    "a cross-seed candidate was not added");
+                continue;
+            }
+        };
+
+        let theirs_match = {
+            let id = id.clone();
+            let ours = candidate.files.clone();
+            core.manager
+                .with(move |state| {
+                    use redeluge_libtorrent::{flags, FlagChange};
+                    let theirs: Vec<(String, i64)> = state
+                        .session
+                        .files(&id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|file| (file.path, file.size))
+                        .collect();
+                    if !xseed::same_files(&ours, &theirs) {
+                        return false;
+                    }
+                    // Checked against the files, then stopped by libtorrent
+                    // itself before it can download a byte; upload mode in
+                    // case it is ever not.
+                    let change = FlagChange::new()
+                        .set_to(flags::PAUSED, false)
+                        .set_to(flags::STOP_WHEN_READY, true)
+                        .set_to(flags::UPLOAD_MODE, true);
+                    state.session.set_flags(&id, change).is_ok()
+                })
+                .await
+                .unwrap_or(false)
+        };
+        if !theirs_match {
+            remove_for_rule(
+                core,
+                &id,
+                &item.title,
+                false,
+                rule::XSEED,
+                format!("not the same files as on {}", candidate.target),
+                now(),
+            )
+            .await;
+            continue;
+        }
+        if !candidate.label.is_empty() {
+            core.assign_label(&id, &candidate.label).await.ok();
+        }
+        tracing::info!(torrent = %id, source = %candidate.id, tracker = %candidate.target,
+            "checking a cross-seed against the files already here");
+        added.push(XseedPending {
+            id,
+            name: item.title.clone(),
+            target: candidate.target.clone(),
+        });
+        // One is enough: the same files on the same tracker twice is a dupe.
+        break;
+    }
+    Some(added)
+}
+
+/// Seeds the cross-seeds whose check found every piece, and removes the rest,
+/// leaving the files alone. The ones still checking are handed back.
+async fn confirm_cross_seeds(core: &Core, pending: Vec<XseedPending>) -> Vec<XseedPending> {
+    let mut waiting = Vec::new();
+    for cross in pending {
+        let verdict = {
+            let id = cross.id.clone();
+            core.manager
+                .with(move |state| {
+                    use redeluge_libtorrent::{flags, FlagChange, TorrentState};
+                    let status = state.session.torrent_status(&id).ok()?;
+                    if matches!(
+                        status.state,
+                        TorrentState::CheckingFiles | TorrentState::CheckingResumeData
+                    ) || !status.is_paused
+                    {
+                        return Some(None);
+                    }
+                    if status.progress < 1.0 {
+                        return Some(Some(false));
+                    }
+                    let change = FlagChange::new()
+                        .set_to(flags::UPLOAD_MODE, false)
+                        .set_to(flags::STOP_WHEN_READY, false)
+                        .set_to(flags::AUTO_MANAGED, true)
+                        .set_to(flags::PAUSED, false);
+                    state.session.set_flags(&id, change).ok()?;
+                    if let Some(torrent) = state.torrents.get_mut(&id) {
+                        torrent.options.paused = false;
+                        torrent.options.auto_managed = true;
+                    }
+                    state.mark_dirty();
+                    Some(Some(true))
+                })
+                .await
+                .ok()
+                .flatten()
+        };
+        match verdict {
+            // Gone, or libtorrent would not take the change: nothing to wait for.
+            None => {}
+            Some(None) => waiting.push(cross),
+            Some(Some(true)) => {
+                tracing::info!(torrent = %cross.id, tracker = %cross.target, "cross-seeding");
+                record(
+                    core,
+                    Action::new(rule::XSEED, did::ADDED, now())
+                        .torrent(&cross.id, &cross.name)
+                        .detail(format!("the same files, seeded on {} too", cross.target)),
+                );
+            }
+            Some(Some(false)) => {
+                remove_for_rule(
+                    core,
+                    &cross.id,
+                    &cross.name,
+                    false,
+                    rule::XSEED,
+                    format!("not every piece for {} is here", cross.target),
+                    now(),
+                )
+                .await;
+            }
+        }
+    }
+    waiting
 }
 
 // ------------------------------------------------------------------ archive

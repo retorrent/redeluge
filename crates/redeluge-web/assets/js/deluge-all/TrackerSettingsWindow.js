@@ -1000,6 +1000,42 @@ Deluge.TrackerSettingsWindow.RULES = [
         ],
     },
     {
+        key: 'xseed',
+        section: _('Cross-seed'),
+        title: _('Cross-seed finished torrents'),
+        boxLabel: _('Seed the same files on other trackers too'),
+        note: _(
+            'Each finished torrent is searched for on each tracker below, by name, through the Search address set on that tracker, and again as often as Preferences, Other says (a week by default). Only a result of exactly the same size is downloaded; it is added over the files already here and kept only if its file list is the same and every piece checks. Otherwise it is removed and the files are left alone.'
+        ),
+        fields: [
+            {
+                name: 'xseed_to',
+                xtype: 'textfield',
+                fieldLabel: _('Trackers (comma separated):'),
+                labelSeparator: '',
+                width: 240,
+            },
+        ],
+    },
+    {
+        key: 'torznab',
+        section: _('Search'),
+        title: _('Search this tracker'),
+        boxLabel: _('Other trackers may cross-seed here'),
+        note: _(
+            'The Torznab address of this tracker in Prowlarr or Jackett, API key included, for example http://prowlarr:9696/1/api?apikey=... Used when another tracker cross-seeds to this one.'
+        ),
+        fields: [
+            {
+                name: 'torznab_url',
+                xtype: 'textfield',
+                fieldLabel: _('Torznab address:'),
+                labelSeparator: '',
+                width: 240,
+            },
+        ],
+    },
+    {
         key: 'block',
         section: _('Block'),
         title: _('Block this tracker'),

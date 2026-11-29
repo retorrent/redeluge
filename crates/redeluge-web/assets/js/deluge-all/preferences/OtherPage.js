@@ -91,6 +91,35 @@ Deluge.preferences.Other = Ext.extend(Ext.form.FormPanel, {
         });
 
         this.setDatabaseEnabled(false);
+
+        // Cross-seeding is set per tracker; how often to look again is not.
+        var xseed = this.add({
+            xtype: 'fieldset',
+            border: false,
+            title: _('Cross-seed'),
+            autoHeight: true,
+            labelWidth: 170,
+            style: 'padding-top: 5px; margin-bottom: 0px;',
+        });
+        this.xseedDays = xseed.add({
+            xtype: 'spinnerfield',
+            fieldLabel: _('Search again every (days):'),
+            labelSeparator: '',
+            width: 80,
+            decimalPrecision: 1,
+            minValue: 0.1,
+            maxValue: 3650,
+            incrementValue: 1,
+            value: 7,
+        });
+        xseed.add({
+            xtype: 'label',
+            text: _(
+                'How often a finished torrent is looked for again on the trackers its own allows cross-seeding to, in Tracker Settings. A release uploaded there later is found on the next search.'
+            ),
+            style: 'display: block; margin: 2px 0 6px 0; opacity: 0.72;',
+        });
+
         this.addBackupBox();
 
         this.on('show', this.onPageShow, this);
@@ -99,6 +128,15 @@ Deluge.preferences.Other = Ext.extend(Ext.form.FormPanel, {
     onPageShow: function () {
         if (this.dbLoaded) return;
         this.dbLoaded = true;
+        deluge.client.core.get_config_value('tracker', {
+            success: function (settings) {
+                this.xseedDays.setValue(
+                    Deluge.number((settings || {})['xseed_retry_days'], 7)
+                );
+                this.xseedLoaded = true;
+            },
+            scope: this,
+        });
         deluge.client.core.get_config_value('countrydb', {
             success: function (settings) {
                 settings = settings || {};
@@ -258,6 +296,18 @@ Deluge.preferences.Other = Ext.extend(Ext.form.FormPanel, {
     onApply: function () {
         // Nothing read means nothing of this page's to write.
         if (!this.dbLoaded) return;
+        if (this.xseedLoaded) {
+            var days = Deluge.number(this.xseedDays.getValue(), 7);
+            // The tracker rules share the key: read it fresh and change one
+            // value, rather than write back a copy from when the page opened.
+            deluge.client.core.get_config_value('tracker', {
+                success: function (settings) {
+                    settings = settings || {};
+                    settings['xseed_retry_days'] = days;
+                    deluge.client.core.set_config({ tracker: settings });
+                },
+            });
+        }
         deluge.client.core.set_config({
             countrydb: {
                 enabled: this.db.enabled.getValue() === true,

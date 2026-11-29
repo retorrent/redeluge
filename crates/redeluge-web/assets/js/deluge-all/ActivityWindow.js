@@ -196,6 +196,7 @@ Deluge.ActivityWindow = Ext.extend(Ext.Window, {
             archive: _('Archive'),
             watch: _('Watched folder'),
             stuck: _('Stalled'),
+            xseed: _('Cross-seed'),
         };
         return names[value] || Ext.util.Format.htmlEncode(value);
     },

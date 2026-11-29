@@ -202,6 +202,23 @@ pub struct Options {
     /// How long after it finished downloading, in hours.
     #[serde(default)]
     pub label_after_hours: f64,
+
+    // ------------------------------------------------------------ cross-seed
+    /// Look for these torrents on the trackers in `xseed_to` and, where the
+    /// very same files are there, seed them there too. See `xseed.rs`.
+    #[serde(default)]
+    pub xseed: bool,
+    /// The trackers that may be cross-seeded to, by host, comma separated.
+    #[serde(default)]
+    pub xseed_to: String,
+    /// Other trackers may cross-seed to this one, searching it at the
+    /// address below.
+    #[serde(default)]
+    pub torznab: bool,
+    /// How this tracker is searched when another one cross-seeds to it: a
+    /// Torznab address (Prowlarr, Jackett), API key included.
+    #[serde(default)]
+    pub torznab_url: String,
 }
 
 fn a_day() -> f64 {
@@ -254,6 +271,10 @@ impl Default for Options {
             label_on_add: true,
             label_when_done: false,
             label_after_hours: 0.0,
+            xseed: false,
+            xseed_to: String::new(),
+            torznab: false,
+            torznab_url: String::new(),
         }
     }
 }
@@ -313,6 +334,10 @@ impl Options {
             label_on_add: self.label_on_add,
             label_when_done: self.label_when_done,
             label_after_hours: hours(self.label_after_hours),
+            xseed: self.xseed,
+            xseed_to: self.xseed_to.trim().to_owned(),
+            torznab: self.torznab,
+            torznab_url: self.torznab_url.trim().to_owned(),
         }
     }
 
@@ -405,7 +430,7 @@ fn hours(value: f64) -> f64 {
 }
 
 /// The `tracker` key of `core.conf`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// The trackers somebody has set a rule on, by host.
     ///
@@ -419,6 +444,24 @@ pub struct Settings {
     /// is held, its *arr told, and removed like any other banned torrent.
     #[serde(default)]
     pub ban_names: Vec<String>,
+    /// How often a finished torrent is searched for again on the trackers
+    /// it may be cross-seeded to, in days. See `xseed.rs`.
+    #[serde(default = "a_week")]
+    pub xseed_retry_days: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            trackers: BTreeMap::new(),
+            ban_names: Vec::new(),
+            xseed_retry_days: a_week(),
+        }
+    }
+}
+
+fn a_week() -> f64 {
+    7.0
 }
 
 impl Settings {
@@ -451,6 +494,12 @@ impl Settings {
                 .map(|(host, options)| (host.clone(), options.sane()))
                 .collect(),
             ban_names: self.ban_names.clone(),
+            // An hour at least: an indexer is somebody else's server.
+            xseed_retry_days: if self.xseed_retry_days.is_finite() {
+                self.xseed_retry_days.clamp(1.0 / 24.0, 3650.0)
+            } else {
+                a_week()
+            },
         }
     }
 

@@ -42,9 +42,11 @@ pub mod rule {
     pub const WATCH: &str = "watch";
     /// The daemon's own rule for downloads that never start.
     pub const STUCK: &str = "stuck";
+    /// Cross-seeding a finished torrent on another tracker.
+    pub const XSEED: &str = "xseed";
 
     pub const ALL: &[&str] = &[
-        TRACKER, LABEL, IDLE, DISK, SCHEDULE, RATIO, FEED, BLOCKLIST, ARCHIVE, WATCH, STUCK,
+        TRACKER, LABEL, IDLE, DISK, SCHEDULE, RATIO, FEED, BLOCKLIST, ARCHIVE, WATCH, STUCK, XSEED,
     ];
 }
 
